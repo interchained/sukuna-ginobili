@@ -1,5 +1,44 @@
 # Imagine Training Lineage
 
+## Ginobili graft stack (2026-11-28, branch `complete-training-stack`)
+
+The Ginobili training stack was completed on top of the locked v1 architecture
+(frozen Llama-3.1-8B-Instruct + 12 grafted micro-experts/layer, top-6, zero-init
+output projections):
+
+- **Loader** (`ginobili/model.py`): grafts any HF Llama, verifies the trainable
+  set is banks+routers only, and fingerprints the frozen base
+  (`base_weights_hash`, SHA-256 over non-bank params) for pack binding.
+- **Gates** (`ginobili/gates.py`): Gate 0 exact-zero logit identity vs stock;
+  Gate 1 awakening from `expert_weight_movement`; Gate 2 per-expert ablation
+  (forward-hook zeroing, no weight mutation — identity is earned per expert);
+  Gate 3 collaboration (k=6 vs k=1 loss); Gate 4 context endurance (loss across
+  increasing context lengths). All return structured verdict dicts.
+- **Driver** (`ginobili/run.py`): epochs over corpus JSONL dirs, AdamW +
+  warmup/cosine LR, per-step k sampling, JSONL + live progress logging.
+- **Checkpoints** (`ginobili/shards.py`): per-expert shards — one file per named
+  expert with its cross-layer tensors, router rows, and optimizer slice, plus a
+  hashed run manifest. Resume restores any subset; rolling back one expert
+  leaves the others bit-identical.
+- **Expert pack** (`ginobili/pack.py`, `docs/PACK_FORMAT.md`): the sidecar
+  artifact. A pack holds only bank+router tensors + a manifest binding it to a
+  base model id and base weights hash; loading refuses a mismatched base.
+  Packs assemble from a live model or directly from checkpoint shards, and may
+  include a subset of experts (e.g. only Gate 2 earners); absent experts are
+  masked and routing renormalizes over the experts present.
+  `scripts/export_pack_gguf.py` writes the pack as GGUF using the llama.cpp
+  ginobili architecture's tensor names (`blk.{L}.ffn_gate_inp`,
+  `ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`) and `ginobili.*` metadata.
+  Known caveat, documented in PACK_FORMAT.md: llama.cpp's MoE path renormalizes
+  selected expert weights while the PyTorch spec sums raw softmax
+  probabilities — a trainer/runtime parity item to settle before V100 serving.
+- **Tests**: 36 new tests (92 total runnable) cover the loader, all five gates,
+  shard round-trip/rollback, driver resume continuity, pack round-trips
+  (full + subset), GGUF read-back, and a parity test of the graft forward
+  against an independent implementation of the documented math.
+
+
+
 Current training plan:
 
 - **Teacher:** `deepseek-ai/deepseek-coder-6.7b-instruct`

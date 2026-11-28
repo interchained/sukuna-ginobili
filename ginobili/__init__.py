@@ -13,6 +13,13 @@ from .experts import MicroExpert, ExpertBank, routing_supervision_loss, load_bal
 from .graft import GraftedMLP, graft_model, count_parameters, iter_banks, set_top_k
 from .data import EXPERTS, load_corpus, GinobiliDataset, collate
 from .train import train_steps, expert_weight_movement
+from .model import build_grafted_model, base_weights_hash
+from .gates import (gate0_identity, gate1_awakening, gate2_ablation,
+                    gate3_collaboration, gate4_context)
+from .shards import save_shards, load_shards, apply_shards, rollback_expert
+from .run import TrainConfig, run_training
+from .pack import (PACK_FORMAT_VERSION, save_pack, save_pack_from_shards,
+                   load_pack, mask_absent_experts)
 
 __all__ = [
     "GinobiliConfig",
@@ -31,4 +38,22 @@ __all__ = [
     "collate",
     "train_steps",
     "expert_weight_movement",
+    "build_grafted_model",
+    "base_weights_hash",
+    "gate0_identity",
+    "gate1_awakening",
+    "gate2_ablation",
+    "gate3_collaboration",
+    "gate4_context",
+    "save_shards",
+    "load_shards",
+    "apply_shards",
+    "rollback_expert",
+    "TrainConfig",
+    "run_training",
+    "PACK_FORMAT_VERSION",
+    "save_pack",
+    "save_pack_from_shards",
+    "load_pack",
+    "mask_absent_experts",
 ]

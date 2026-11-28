@@ -247,6 +247,37 @@ The first checkpoint is still judged on the held-out schema with
 
 ---
 
+## 🏀 Ginobili: the grafted-expert training stack (the sidecar)
+
+This fork also carries **Ginobili v1**: a frozen Llama-3.1-8B-Instruct base with
+12 grafted SwiGLU micro-experts per layer (intermediate 512) in a parallel
+additive branch — `y = x + F_frozen(z) + Σ pᵢ·Eᵢ(z)`. Expert output projections
+are zero-initialized, so the grafted model is *exactly* the stock base until
+training moves it. Only experts + routers train (~2.4B of ~10.45B params).
+
+The base is the machine; the trained experts ship as a **sidecar**: an
+*expert pack* — a detachable file holding only bank + router tensors, bound to
+its base by a weights hash. No pack = pure stock Llama. The full pack contract
+(tensor names, the per-expert shard format, GGUF layout, routing math) lives in
+[docs/PACK_FORMAT.md](docs/PACK_FORMAT.md).
+
+| piece | where |
+|---|---|
+| Model loader (graft + freeze verify + base hash) | `ginobili/model.py` |
+| Gates 0–4 (identity, awakening, ablation, collaboration, context) | `ginobili/gates.py`, `scripts/gate0_identity.py` |
+| Production run driver (epochs, warmup/cosine, resumable) | `ginobili/run.py`, `scripts/train_ginobili.py` |
+| Per-expert checkpoint shards (subset resume, single-expert rollback) | `ginobili/shards.py` |
+| Expert pack save/load (subset packs, base-mismatch refusal) | `ginobili/pack.py`, `scripts/export_pack_gguf.py` |
+
+Checkpoints shard **per expert**: each of the 12 named experts gets its own
+shard (its tensors across all layers, its router rows, its optimizer slice), so
+one expert can be rolled back or shipped without disturbing the others — a pack
+can include only the experts that earned their identity at Gate 2, and absent
+experts are masked out of routing entirely.
+
+Gate 0 is a hard proof, not a vibe: stock vs grafted logits on fixed prompts
+must differ by exactly 0.0, or the run does not proceed.
+
 ## 🗺️ Status
 
 | component | state |
