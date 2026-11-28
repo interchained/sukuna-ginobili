@@ -41,3 +41,22 @@ bash scripts/train_imagine.sh
 ```
 
 The teacher proposes candidate SQL, but only examples accepted by the NEDB-ENGINE execution gate are admitted to the training corpus.
+
+## Ginobili layer: Imagine v13 rebranded (2026-11-28)
+
+The Imagine v13 corpus joins the Ginobili corpus as its own layer,
+`corpus/imagine-v13/`, teacher tag `imagine-v13` — per Mark's decisions of
+2026-11-28: Imagine is rebranded to Ginobili, and identity training lives in
+the sidecar (expert side), never in the (stock, untouched) base.
+
+Additive tranche banked: 45,990 source rows (tooluse 26,280 + discrimination
+19,710, from `~/workspace/sukuna-imagine-v13-corpus/`) -> 10,205 records after
+exact-duplicate removal, via `scripts/transform_v13_layer.py` (rebrand with
+verb guard, system fold, documented tagging rules). Validator: 0 errors;
+cross-layer prompt overlap vs the 32,100 teacher records: 0.
+
+Pending: the v12 base families (identity 43,362 / protocol 26,280 /
+sql 61,758) are not on this VM — they live on the training box as
+`corpus/v12_train.jsonl`. When supplied, the same transform command (in the
+layer README) produces the full 177,390-row layer. Training-mix ratio
+between this layer and the three teachers' corpora is Mark's separate call.
