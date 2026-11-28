@@ -43,6 +43,11 @@ class ExpertBank(nn.Module):
         # Trainer-set override (k-sampling during training); None = use
         # the caller's top_k or the config default.
         self.force_top_k: int | None = None
+        # Indices of experts treated as absent (e.g. not present in a
+        # loaded expert pack). Plain attribute — NOT a parameter or
+        # buffer — so the state_dict is unchanged. Empty (the default)
+        # is bit-identical to the unmasked behavior.
+        self.absent: frozenset[int] = frozenset()
 
     def _effective_k(self, probs: torch.Tensor, top_k: int, full_court: bool) -> torch.Tensor:
         """Per-token k: full court forces max; otherwise widen when unsure."""
@@ -70,6 +75,21 @@ class ExpertBank(nn.Module):
             top_k = self.force_top_k
         k_req = cfg.top_k if top_k is None else top_k
         probs = F.softmax(self.router(z), dim=-1)
+        if self.absent:
+            # Mask absent experts before selection: zero their mass and
+            # renormalize over the present experts, and cap k at the
+            # number of present experts.
+            idx = torch.tensor(sorted(self.absent), dtype=torch.long,
+                               device=probs.device)
+            probs = probs.index_fill(-1, idx, 0.0)
+            present_mass = probs.sum(dim=-1, keepdim=True)
+            probs = torch.where(present_mass > 0,
+                                probs / present_mass.clamp(min=1e-20), probs)
+            n_present = cfg.num_experts - len(self.absent)
+            k_req = min(k_req, n_present)
+            if full_court:
+                full_court = False
+                k_req = n_present
         ks = self._effective_k(probs, k_req, full_court)
         max_k = int(ks.max().item())
         top_vals, top_idx = probs.topk(max_k, dim=-1)

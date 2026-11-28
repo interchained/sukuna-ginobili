@@ -1,0 +1,346 @@
+"""Ginobili training gates 0-4: structured verdicts.
+
+Every gate returns a dict with at least::
+
+    {"gate": int, "pass": bool, "metrics": {...}, "details": {...}}
+
+Gate summary:
+- Gate 0 (identity): a freshly grafted model must reproduce the stock
+  model's logits *exactly* (max abs diff == 0.0), because expert output
+  projections are zero-initialised.
+- Gate 1 (awakening): every expert's ``down_proj`` must have moved off
+  zero (see :func:`ginobili.train.expert_weight_movement`).
+- Gate 2 (specialization): an expert earns its identity only if ablating
+  it raises the loss on its own tagged batches by more than ``threshold``.
+  Ablation is done with removable forward hooks that zero the expert's
+  output -- weights are never mutated.
+- Gate 3 (collaboration): the full formation (``k_full``) must beat a
+  single expert (``k_single``) on mean loss.
+- Gate 4 (context endurance): losses must stay finite across sequence
+  lengths and the longest-length loss must not grow by more than
+  ``max_growth`` (relative) over the shortest-length loss.
+
+All gates run under ``no_grad`` in ``eval()`` mode (except Gate 1, which
+is a pure weight readout) and restore the model's training mode and any
+top-k override they touched.
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+
+from .data import EXPERTS, EXPERT_INDEX
+from .graft import iter_banks, set_top_k
+from .train import expert_weight_movement
+
+
+# ---------------------------------------------------------------- helpers
+
+def _model_device(model) -> torch.device:
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch.device("cpu")
+
+
+def _move_batch(batch: dict, device) -> dict:
+    return {k: (v.to(device) if isinstance(v, torch.Tensor) else v)
+            for k, v in batch.items()}
+
+
+def _mean_loss(model, batches, device) -> float:
+    """Mean of ``model(input_ids, labels).loss`` over collated batches."""
+    losses = []
+    with torch.no_grad():
+        for batch in batches:
+            b = _move_batch(batch, device)
+            out = model(input_ids=b["input_ids"], labels=b["labels"])
+            losses.append(float(out.loss.detach().cpu()))
+    if not losses:
+        return float("nan")
+    return sum(losses) / len(losses)
+
+
+def _as_input_ids(item, tokenizer, device) -> torch.Tensor:
+    if isinstance(item, str):
+        if tokenizer is None:
+            raise TypeError(
+                "gate0_identity: string prompts require a tokenizer")
+        if hasattr(tokenizer, "encode"):
+            ids = tokenizer.encode(item)
+        else:
+            ids = tokenizer(item)
+        if isinstance(ids, dict):
+            ids = ids["input_ids"]
+        return torch.tensor(ids, dtype=torch.long, device=device).reshape(1, -1) \
+            if not isinstance(ids, torch.Tensor) else ids.to(device)
+    if isinstance(item, torch.Tensor):
+        t = item.to(device=device, dtype=torch.long)
+        return t.unsqueeze(0) if t.dim() == 1 else t
+    # list[int] / tuple[int]
+    return torch.tensor(list(item), dtype=torch.long, device=device).reshape(1, -1)
+
+
+class _EvalMode:
+    """Context manager: eval() + no_grad bookkeeping, restores train mode."""
+
+    def __init__(self, *models):
+        self._models = models
+        self._was_training = []
+
+    def __enter__(self):
+        for m in self._models:
+            self._was_training.append(m.training)
+            m.eval()
+        return self
+
+    def __exit__(self, *exc):
+        for m, was in zip(self._models, self._was_training):
+            if was:
+                m.train()
+            else:
+                m.eval()
+        return False
+
+
+# ------------------------------------------------------------------ gates
+
+def gate0_identity(model_stock, model_grafted, prompts=None, tokenizer=None,
+                   input_ids_list=None, **kwargs):
+    """Gate 0: grafted logits must equal stock logits exactly.
+
+    ``prompts`` (also accepted as ``input_ids_list`` or the ``input_ids``
+    kwarg) is a list whose items are input_ids tensors, lists of ints, or
+    -- with ``tokenizer`` supplied -- strings.
+    """
+    if prompts is None:
+        prompts = input_ids_list if input_ids_list is not None \
+            else kwargs.get("input_ids")
+    if prompts is None:
+        raise TypeError("gate0_identity requires a list of prompts/input_ids")
+    prompts = list(prompts)
+
+    stock_device = _model_device(model_stock)
+    grafted_device = _model_device(model_grafted)
+
+    max_abs_diff = 0.0
+    per_prompt = []
+    with _EvalMode(model_stock, model_grafted), torch.no_grad():
+        for item in prompts:
+            ids_stock = _as_input_ids(item, tokenizer, stock_device)
+            ids_grafted = _as_input_ids(item, tokenizer, grafted_device)
+            logits_stock = model_stock(ids_stock).logits
+            logits_grafted = model_grafted(ids_grafted).logits
+            if logits_stock.shape != logits_grafted.shape:
+                diff = float("inf")
+            else:
+                diff = float((logits_stock.detach().cpu()
+                              - logits_grafted.detach().cpu())
+                             .abs().max().item()) if logits_stock.numel() else 0.0
+            per_prompt.append(diff)
+            max_abs_diff = max(max_abs_diff, diff)
+
+    passed = max_abs_diff == 0.0
+    return {
+        "gate": 0,
+        "pass": passed,
+        "metrics": {
+            "max_abs_diff": max_abs_diff,
+            "num_prompts": len(prompts),
+        },
+        "details": {
+            "per_prompt_max_abs_diff": per_prompt,
+            "criterion": "max_abs_diff == 0.0 exactly",
+        },
+    }
+
+
+def gate1_awakening(model, threshold: float = 0.0):
+    """Gate 1: every expert's down_proj total |weight| must exceed threshold."""
+    movement = expert_weight_movement(model)
+    per_expert_pass = {name: (value > threshold)
+                       for name, value in movement.items()}
+    passed = all(per_expert_pass.values()) if per_expert_pass else False
+    values = list(movement.values())
+    return {
+        "gate": 1,
+        "pass": passed,
+        "metrics": {
+            "threshold": threshold,
+            "min_movement": min(values) if values else 0.0,
+            "mean_movement": (sum(values) / len(values)) if values else 0.0,
+            "num_awake": sum(1 for v in per_expert_pass.values() if v),
+            "num_experts": len(movement),
+        },
+        "details": {
+            "movement": movement,
+            "per_expert_pass": per_expert_pass,
+        },
+    }
+
+
+def _zero_output_hook(module, inputs, output):
+    return torch.zeros_like(output)
+
+
+def gate2_ablation(model, eval_batches_by_expert=None, base_loss_by_expert=None,
+                   threshold: float = 0.0):
+    """Gate 2: per-expert ablation proof of specialization.
+
+    For each expert ``e``: ``delta = loss_without_e - loss_with_e`` on
+    ``e``'s tagged batches; ``e`` earns its identity iff ``delta >
+    threshold``. Ablation zeroes ``e``'s output in every bank via a
+    removable forward hook on its ``MicroExpert`` module -- no weights
+    are mutated and hooks are always removed afterwards.
+
+    ``base_loss_by_expert`` may supply precomputed ``loss_with_e`` values;
+    experts missing from it get theirs computed live.
+    """
+    eval_batches_by_expert = eval_batches_by_expert or {}
+    base_loss_by_expert = base_loss_by_expert or {}
+    device = _model_device(model)
+    banks = list(iter_banks(model))
+
+    per_expert = {}
+    with _EvalMode(model):
+        for name in EXPERTS:
+            batches = eval_batches_by_expert.get(name)
+            if not batches:
+                per_expert[name] = {
+                    "earned": False,
+                    "reason": "no eval data",
+                    "loss_with": None,
+                    "loss_without": None,
+                    "delta": None,
+                }
+                continue
+            if name in base_loss_by_expert:
+                loss_with = float(base_loss_by_expert[name])
+            else:
+                loss_with = _mean_loss(model, batches, device)
+
+            idx = EXPERT_INDEX[name]
+            handles = []
+            try:
+                for _layer_idx, bank in banks:
+                    if idx < len(bank.experts):
+                        handles.append(
+                            bank.experts[idx].register_forward_hook(_zero_output_hook))
+                loss_without = _mean_loss(model, batches, device)
+            finally:
+                for h in handles:
+                    h.remove()
+
+            delta = loss_without - loss_with
+            per_expert[name] = {
+                "earned": bool(delta > threshold),
+                "loss_with": loss_with,
+                "loss_without": loss_without,
+                "delta": delta,
+                "num_batches": len(batches),
+            }
+
+    deltas = [v["delta"] for v in per_expert.values() if v["delta"] is not None]
+    passed = all(v["earned"] for v in per_expert.values())
+    return {
+        "gate": 2,
+        "pass": passed,
+        "metrics": {
+            "threshold": threshold,
+            "num_earned": sum(1 for v in per_expert.values() if v["earned"]),
+            "num_experts": len(EXPERTS),
+            "mean_delta": (sum(deltas) / len(deltas)) if deltas else None,
+        },
+        "details": {"per_expert": per_expert},
+    }
+
+
+def gate3_collaboration(model, batches, k_full: int = 6, k_single: int = 1):
+    """Gate 3: mean loss at ``k_full`` must be below mean loss at ``k_single``."""
+    batches = list(batches) if batches else []
+    device = _model_device(model)
+    if not batches:
+        return {
+            "gate": 3,
+            "pass": False,
+            "metrics": {"k_full": k_full, "k_single": k_single,
+                        "loss_k_full": None, "loss_k_single": None,
+                        "num_batches": 0},
+            "details": {"reason": "no eval batches"},
+        }
+    with _EvalMode(model):
+        try:
+            set_top_k(model, k_full)
+            loss_full = _mean_loss(model, batches, device)
+            set_top_k(model, k_single)
+            loss_single = _mean_loss(model, batches, device)
+        finally:
+            set_top_k(model, None)
+    passed = bool(loss_full < loss_single)
+    return {
+        "gate": 3,
+        "pass": passed,
+        "metrics": {
+            "k_full": k_full,
+            "k_single": k_single,
+            "loss_k_full": loss_full,
+            "loss_k_single": loss_single,
+            "improvement": loss_single - loss_full,
+            "num_batches": len(batches),
+        },
+        "details": {"criterion": "loss_k_full < loss_k_single"},
+    }
+
+
+def gate4_context(model, make_batch, lengths=(16, 64, 256),
+                  max_growth: float = 2.0):
+    """Gate 4: context endurance across sequence lengths.
+
+    ``make_batch(length)`` must return one collated batch of that sequence
+    length. Pass iff every loss is finite and
+    ``loss(longest) <= loss(shortest) * (1 + max_growth)``.
+    Default ``max_growth=2.0``: the longest-context loss may at most
+    triple the shortest-context loss.
+    """
+    lengths = list(lengths)
+    device = _model_device(model)
+    losses = {}
+    with _EvalMode(model), torch.no_grad():
+        for length in lengths:
+            batch = _move_batch(make_batch(length), device)
+            out = model(input_ids=batch["input_ids"], labels=batch["labels"])
+            losses[int(length)] = float(out.loss.detach().cpu())
+
+    all_finite = all(math.isfinite(v) for v in losses.values())
+    shortest = losses[int(lengths[0])]
+    longest = losses[int(lengths[-1])]
+    growth = None
+    within = False
+    if all_finite:
+        if shortest > 0:
+            growth = (longest - shortest) / shortest
+            within = bool(longest <= shortest * (1.0 + max_growth))
+        elif shortest == 0:
+            growth = 0.0 if longest == 0 else float("inf")
+            within = bool(longest == 0)
+        else:  # negative loss is not expected for CE; treat bound literally
+            within = bool(longest <= shortest * (1.0 + max_growth))
+    passed = bool(all_finite and within)
+    return {
+        "gate": 4,
+        "pass": passed,
+        "metrics": {
+            "losses_by_length": {str(k): v for k, v in losses.items()},
+            "all_finite": all_finite,
+            "max_growth": max_growth,
+            "growth": growth,
+            "loss_shortest": shortest,
+            "loss_longest": longest,
+        },
+        "details": {
+            "lengths": [int(x) for x in lengths],
+            "criterion": "all losses finite and "
+                         "loss(longest) <= loss(shortest) * (1 + max_growth)",
+        },
+    }
