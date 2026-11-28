@@ -125,7 +125,9 @@ def routing_supervision_loss(router_probs: torch.Tensor,
     tagged = target_experts.to(router_probs.dtype)
     counts = tagged.sum(dim=-1, keepdim=True).clamp(min=1.0)
     target = target * (1.0 - boost) + tagged / counts * boost
-    return F.kl_div(router_probs.clamp(min=1e-9).log(), target, reduction="batchmean")
+    kl = F.kl_div(router_probs.clamp(min=1e-9).log(), target,
+                  reduction="none").sum(dim=-1)
+    return kl.mean()
 
 
 def load_balance_loss(router_probs: torch.Tensor,

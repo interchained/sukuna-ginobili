@@ -83,6 +83,11 @@ def build_grafted_model(source, config: GinobiliConfig | None = None,
 
     graft_model(model, config)
 
+    base_dtype = next(q.dtype for name, q in model.named_parameters()
+                      if ".bank." not in name)
+    for _layer_idx, bank in iter_banks(model):
+        bank.to(base_dtype)
+
     # Verify the freeze contract: graft_model is supposed to guarantee it,
     # but the loader is the trust boundary for every other lane, so check.
     offenders = [name for name, p in model.named_parameters()

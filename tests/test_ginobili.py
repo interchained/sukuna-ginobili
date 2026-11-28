@@ -89,3 +89,20 @@ def test_topk_configurable_and_full_court():
     assert int(routing["k"].min()) == 12
     out2, _ = bank(z, top_k=2)
     assert out2.shape == z.shape
+
+
+def test_supervision_loss_is_token_averaged_not_summed():
+    # Regression (2026-11-28, found live on the B200 by Mark): the KL term
+    # used reduction="batchmean", which divides by batch but SUMS over
+    # tokens, so at 2048 tokens sup read 60-330 in the training log and
+    # drowned the LM loss (~8). It must be a per-token mean: tiling
+    # identical tokens must not move the value.
+    torch.manual_seed(0)
+    probs = torch.softmax(torch.randn(2, 4, 12), dim=-1)
+    target = torch.zeros(2, 4, 12)
+    target[..., 3] = 1.0
+    short = routing_supervision_loss(probs, target, boost=0.35)
+    long = routing_supervision_loss(probs.repeat(1, 512, 1),
+                                     target.repeat(1, 512, 1), boost=0.35)
+    assert torch.allclose(short, long, atol=1e-6)
+    assert float(short) < 2.0

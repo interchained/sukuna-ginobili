@@ -117,3 +117,21 @@ def test_base_weights_hash_dtype_aware():
     h32 = base_weights_hash(m1)
     m64 = m1.to(torch.float64)
     assert base_weights_hash(m64) != h32
+
+
+def test_banks_align_to_bf16_backbone_dtype():
+    # Regression (2026-11-28, found live on the B200): an HF backbone loads
+    # in its config dtype (bf16 for Llama-3.1), while freshly grafted banks
+    # are fp32 — the router died with "expected m1 and m2 to have the same
+    # dtype". Banks must adopt the backbone dtype at graft time.
+    from transformers import LlamaForCausalLM
+
+    torch.manual_seed(0)
+    stock = LlamaForCausalLM(tiny_config()).to(torch.bfloat16)
+    model, _report = build_grafted_model(stock, GINO)
+    for _idx, bank in iter_banks(model):
+        for p in bank.parameters():
+            assert p.dtype == torch.bfloat16
+    ids = torch.randint(0, 256, (1, 8))
+    out = model(ids)
+    assert out.logits.dtype == torch.bfloat16
