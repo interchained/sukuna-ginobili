@@ -23,7 +23,7 @@ def check_record(r):
             errs.append(f"missing field {f}")
     if errs:
         return errs
-    if r["teacher"] not in ("Muse", "oracle", "grok"):
+    if r["teacher"] not in ("Muse", "oracle", "grok", "imagine-v13"):
         errs.append(f"teacher={r['teacher']!r}")
     ex = r["experts"]
     if not (1 <= len(ex) <= 3):
