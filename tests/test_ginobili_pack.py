@@ -14,11 +14,11 @@ import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
 from ginobili import EXPERTS, GinobiliConfig, graft_model
+from ginobili.model import base_weights_hash
 from ginobili.pack import (load_pack, mask_absent_experts, save_pack,
                            save_pack_from_shards)
 
 BASE_ID = "tiny-llama-test"
-BASE_HASH = "deadbeef" * 8
 SUBSET = ["Syntax", "Operator", "Sentinel"]  # canonical indices 2, 9, 11
 
 
@@ -60,29 +60,31 @@ def ids():
 
 def test_pack_round_trip_full(tmp_path, ids):
     src = tiny_grafted()
-    manifest = save_pack(src, str(tmp_path / "pack"), BASE_ID, BASE_HASH)
+    manifest = save_pack(src, str(tmp_path / "pack"), BASE_ID)
+    # The binding is computed at assembly from the model itself.
+    assert manifest["base_fingerprint"] == base_weights_hash(src)
+    assert manifest["base_fingerprint_algorithm"] == \
+        "sha256-frozen-params-v1"
     assert manifest["experts"] == EXPERTS
     assert manifest["expert_indices"] == list(range(12))
     assert manifest["arch"] == {"num_layers": 2, "hidden_size": 64,
                                 "expert_intermediate": 32}
     dst = fresh_dst()
     out = load_pack(dst, str(tmp_path / "pack"), base_model_id=BASE_ID,
-                    base_weights_hash=BASE_HASH)
-    assert out["base_weights_hash"] == BASE_HASH
+                    base_weights_hash=manifest["base_fingerprint"])
+    assert out["base_weights_hash"] == manifest["base_fingerprint"]
     assert torch.allclose(logits(src, ids), logits(dst, ids), atol=1e-6)
 
 
 def test_pack_round_trip_subset_and_absent_is_inert(tmp_path, ids):
     src = tiny_grafted()
-    save_pack(src, str(tmp_path / "pack"), BASE_ID, BASE_HASH,
-              experts=SUBSET)
+    save_pack(src, str(tmp_path / "pack"), BASE_ID, experts=SUBSET)
     # Reference: the source model with the same subset masking applied.
     mask_absent_experts(src, SUBSET)
     reference = logits(src, ids)
 
     dst = fresh_dst()
-    manifest = load_pack(dst, str(tmp_path / "pack"),
-                         base_weights_hash=BASE_HASH)
+    manifest = load_pack(dst, str(tmp_path / "pack"))
     assert manifest["experts"] == SUBSET
     assert manifest["expert_indices"] == [2, 9, 11]
     got = logits(dst, ids)
@@ -101,7 +103,7 @@ def test_pack_round_trip_subset_and_absent_is_inert(tmp_path, ids):
 
 def test_base_mismatch_refused(tmp_path):
     src = tiny_grafted()
-    save_pack(src, str(tmp_path / "pack"), BASE_ID, BASE_HASH)
+    save_pack(src, str(tmp_path / "pack"), BASE_ID)
     dst = fresh_dst()
     with pytest.raises(ValueError):
         load_pack(dst, str(tmp_path / "pack"), base_weights_hash="0" * 64)
@@ -146,20 +148,22 @@ def test_save_pack_from_shards_subset(tmp_path, ids):
     src = tiny_grafted()
     run_dir = str(tmp_path / "run")
     _write_shards(src, run_dir, EXPERTS)
+    real_hash = base_weights_hash(src)
     manifest = save_pack_from_shards(run_dir, str(tmp_path / "pack"),
-                                     BASE_ID, BASE_HASH, experts=SUBSET)
+                                     BASE_ID, real_hash, experts=SUBSET)
     assert manifest["experts"] == SUBSET
     assert manifest["source"] == {"step": 42, "epoch": 1}
+    assert manifest["base_fingerprint"] == real_hash
 
     mask_absent_experts(src, SUBSET)
     reference = logits(src, ids)
     dst = fresh_dst()
-    load_pack(dst, str(tmp_path / "pack"), base_weights_hash=BASE_HASH)
+    load_pack(dst, str(tmp_path / "pack"), base_weights_hash=real_hash)
     assert torch.allclose(reference, logits(dst, ids), atol=1e-6)
 
     with pytest.raises(ValueError):
         save_pack_from_shards(run_dir, str(tmp_path / "pack2"), BASE_ID,
-                              BASE_HASH, experts=["Syntax", "Nope"])
+                              real_hash, experts=["Syntax", "Nope"])
 
 
 def _load_export_script():
@@ -187,7 +191,7 @@ def test_gguf_export(tmp_path):
     gguf = _gguf()
     src = tiny_grafted()
     pack_dir = str(tmp_path / "pack")
-    save_pack(src, pack_dir, BASE_ID, BASE_HASH, experts=SUBSET)
+    manifest = save_pack(src, pack_dir, BASE_ID, experts=SUBSET)
     out = str(tmp_path / "pack.gguf")
     _load_export_script().export_pack_gguf(pack_dir, out)
 
@@ -215,6 +219,10 @@ def test_gguf_export(tmp_path):
     assert kv("ginobili.full_court") is False
     assert kv("ginobili.pack.format_version") == 1
     assert kv("ginobili.pack.base_model_id") == BASE_ID
+    assert kv("ginobili.pack.base_fingerprint") == \
+        manifest["base_fingerprint"]
+    assert kv("ginobili.pack.base_fingerprint_algorithm") == \
+        "sha256-frozen-params-v1"
     assert kv("ginobili.pack.expert_indices") == [2, 9, 11]
     assert kv("llama.block_count") == 2
     assert kv("llama.embedding_length") == 64

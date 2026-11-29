@@ -52,7 +52,9 @@ y = x + F_frozen(z) + sum_{i in TopK(z)} p_i * E_i(z)
 |---|---|---|
 | `format_version` | int | Pack format version. Currently `1`. |
 | `base_model_id` | string | Identifier of the frozen base the pack was trained on. |
-| `base_weights_hash` | string | Hash of the base model's weights. The base-binding key (below). |
+| `base_fingerprint` | string | Cryptographic fingerprint (SHA-256 hex) of the exact base model the pack was trained against, computed at assembly time. The base-binding key (below). |
+| `base_fingerprint_algorithm` | string | How `base_fingerprint` was computed: `sha256-frozen-params-v1` or `sha256-base-files-v1` (below). |
+| `base_weights_hash` | string | Legacy name for the same fingerprint; always written in sync with `base_fingerprint`. Packs written before the `base_fingerprint` fields existed carry only this field, and it is read as a `sha256-frozen-params-v1` fingerprint. |
 | `arch.num_layers` | int | Number of grafted decoder layers. |
 | `arch.hidden_size` | int | Base hidden size. |
 | `arch.expert_intermediate` | int | Expert SwiGLU intermediate size. |
@@ -80,13 +82,59 @@ has fewer, and its router tensors are correspondingly narrower.
 
 ## Base binding
 
-A pack is only valid for the exact base it was trained against.
-`load_pack(model, pack_dir, base_model_id=..., base_weights_hash=...)`
-**refuses** (raises `ValueError`) when the manifest's
-`base_weights_hash` differs from the expected hash, or when a provided
-`base_model_id` differs from the manifest's. Callers must supply the
-hash of the base they actually loaded; a pack must never be silently
-attached to a different base revision.
+A pack is only valid for the exact base it was trained against —
+geometry alone (layer count, hidden size) cannot distinguish two
+revisions of the same architecture, so the binding is a
+cryptographic fingerprint of the base itself, implemented by
+`ginobili/binding.py`.
+
+**At assembly**, the fingerprint is *computed*, never merely
+asserted by the caller:
+
+- `save_pack` fingerprints the model in hand: the
+  `sha256-frozen-params-v1` hash of its frozen weights (see
+  `base_weights_hash` in `ginobili/model.py`), or, when a
+  `base_dir` is given, the `sha256-base-files-v1` hash of that
+  directory. A caller-supplied hash that disagrees with the
+  measured one aborts assembly.
+- `save_pack_from_shards` takes the fingerprint from the base
+  directory, from an explicitly supplied hash, or from the run
+  manifest's `base_weights_hash` — which `save_shards` records from
+  the live model at training time. With none of the three,
+  assembly refuses: there is nothing to bind the pack to.
+- The two algorithms: `sha256-frozen-params-v1` absorbs each frozen
+  parameter's name, dtype, shape, and raw bytes, in name order.
+  `sha256-base-files-v1` absorbs `config.json`, then every
+  safetensors shard in canonical order (the shard names in
+  `model.safetensors.index.json`, sorted; otherwise all
+  `*.safetensors` files, sorted by name) — for each file its name,
+  byte length, and full contents, streamed so an 8B base is never
+  held in memory. Digests from the two algorithms are not
+  comparable; the algorithm tag travels with the fingerprint.
+
+**At load**, `load_pack` verifies the binding *first*, **fail
+closed**: it raises `BaseBindingError` (a `ValueError`) when the
+pack carries no fingerprint, when the fingerprint's algorithm is
+unknown, when the evidence needed to recompute it was not supplied
+(a base-files pack loaded without `base_dir`), or when the
+recomputed fingerprint differs from the pack's. Verification is
+not optional and there is no override flag, config option, or
+environment variable that skips it. The `base_model_id` /
+`base_weights_hash` arguments remain as additional caller
+assertions on top of the built-in check.
+
+**For the llama.cpp loader** (the contract this format requires of
+the C++ side; the enforcement itself lives in that repo, not here):
+the pack GGUF carries `ginobili.pack.base_fingerprint` and
+`ginobili.pack.base_fingerprint_algorithm` (below). A conforming
+runtime must refuse to attach a pack whose fingerprint it cannot
+verify against the base actually loaded, and must refuse a pack
+carrying no fingerprint at all. For a `sha256-base-files-v1` pack,
+verification means recomputing the documented hash over the
+original base artifact (`config.json` + safetensors shards) — in
+practice at GGUF conversion / serve-prep time, binding the result
+to the base GGUF being served. Export refuses an unbound pack for
+the same reason: an unbound sidecar must not come into existence.
 
 ## Absent-expert semantics
 
@@ -130,6 +178,8 @@ directory with `save_pack_from_shards` — no live model needed.
   "format_version": 1,
   "step": 12000,
   "epoch": 1,
+  "base_model_id": "...",
+  "base_weights_hash": "<sha256-frozen-params-v1 fingerprint of the base, recorded at checkpoint time>",
   "config": { "...": "GinobiliConfig as dict" },
   "shards": {
     "Abacus": {"file": "shards/Abacus.pt", "sha256": "<hex>"},
@@ -195,6 +245,8 @@ Metadata:
 | `ginobili.full_court` | bool | `false` in pack exports (a runtime mode, recorded for the arch KV contract). |
 | `ginobili.pack.format_version` | uint32 | Pack format version (1). |
 | `ginobili.pack.base_model_id` | string | Manifest base model id. |
+| `ginobili.pack.base_fingerprint` | string | The pack's base-model fingerprint (see Base binding). A conforming runtime must verify it against the base actually loaded and refuse on mismatch — and refuse any pack GGUF that lacks it. |
+| `ginobili.pack.base_fingerprint_algorithm` | string | How the fingerprint was computed (`sha256-frozen-params-v1` / `sha256-base-files-v1`); tells the verifier which hash to recompute. |
 | `ginobili.pack.expert_indices` | uint32 array | Canonical indices of the experts present, in tensor stacking order. A runtime must combine this with `expert_count` to know which experts are absent. |
 | `llama.block_count` | uint32 | Number of layers. |
 | `llama.embedding_length` | uint32 | Hidden size. |

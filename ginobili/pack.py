@@ -19,6 +19,12 @@ Loading a pack into a grafted model whose arch matches the manifest
 copies the tensors into the banks and marks every expert NOT in the
 pack as absent (see ExpertBank.absent), so a subset pack runs with its
 missing experts truly removed from routing.
+
+Every pack is cryptographically bound to the exact base model it was
+trained against (see ginobili.binding): the fingerprint is computed
+at assembly time, never merely asserted by the caller, and load_pack
+verifies it against the base actually in hand before attaching
+anything — fail closed, with no override.
 """
 import hashlib
 import json
@@ -28,9 +34,13 @@ from dataclasses import asdict
 import torch
 from safetensors.torch import load_file, save_file
 
+from .binding import (ALGO_BASE_FILES, ALGO_FROZEN_PARAMS,
+                      BaseBindingError, fingerprint_base_dir,
+                      manifest_binding, verify_pack_binding)
 from .config import GinobiliConfig
 from .data import EXPERTS, EXPERT_INDEX
 from .graft import iter_banks
+from .model import base_weights_hash as _live_base_hash
 
 PACK_FORMAT_VERSION = 1
 PACK_JSON = "pack.json"
@@ -82,16 +92,38 @@ def _write_pack(out_dir, tensors, manifest):
     return manifest
 
 
-def save_pack(model, out_dir, base_model_id, base_weights_hash, experts=None):
+def save_pack(model, out_dir, base_model_id, base_weights_hash=None,
+              experts=None, base_dir=None):
     """Extract only the bank/router tensors of a grafted model into a pack.
 
     experts=None means all experts; a subset writes only those experts'
     tensors and only their router rows.
+
+    The base binding is COMPUTED here, never trusted from the caller:
+    with base_dir, the fingerprint is the sha256-base-files-v1 hash of
+    that base model directory; otherwise it is the
+    sha256-frozen-params-v1 hash of the model's own frozen weights.
+    The legacy base_weights_hash argument survives only as an
+    assertion: when given it must equal the fingerprint computed from
+    the model in hand, or assembly refuses (BaseBindingError) rather
+    than stamp a binding that was not measured.
     """
     names, indices = _resolve_experts(experts)
     banks = list(iter_banks(model))
     if not banks:
         raise ValueError("model has no grafted expert banks")
+    live_hash = _live_base_hash(model)
+    if base_weights_hash is not None and base_weights_hash != live_hash:
+        raise BaseBindingError(
+            f"base_weights_hash assertion {base_weights_hash} does not "
+            f"match the model being packed ({live_hash}); refusing to "
+            f"stamp a base binding that was not computed from this base")
+    if base_dir is not None:
+        fingerprint = fingerprint_base_dir(base_dir)
+        algorithm = ALGO_BASE_FILES
+    else:
+        fingerprint = live_hash
+        algorithm = ALGO_FROZEN_PARAMS
     tensors = {}
     for layer_idx, bank in banks:
         router = bank.router.weight.detach().cpu()
@@ -105,7 +137,9 @@ def save_pack(model, out_dir, base_model_id, base_weights_hash, experts=None):
     cfg = banks[0][1].config
     manifest = {
         "base_model_id": base_model_id,
-        "base_weights_hash": base_weights_hash,
+        "base_weights_hash": fingerprint,
+        "base_fingerprint": fingerprint,
+        "base_fingerprint_algorithm": algorithm,
         "arch": _arch_of(banks),
         "config": asdict(cfg),
         "experts": names,
@@ -115,17 +149,41 @@ def save_pack(model, out_dir, base_model_id, base_weights_hash, experts=None):
 
 
 def save_pack_from_shards(shards_dir, out_dir, base_model_id,
-                          base_weights_hash, experts=None):
+                          base_weights_hash=None, experts=None,
+                          base_dir=None):
     """Assemble a pack from a per-expert checkpoint shard directory,
     without a live model. See docs/PACK_FORMAT.md for the shard format.
 
     Default experts = all shards present in run_manifest.json.
+
+    The base binding comes from, in order: base_dir (fingerprinted
+    here, sha256-base-files-v1); the base_weights_hash argument (the
+    frozen-params fingerprint recorded for the run); or the
+    run_manifest's own base_weights_hash (recorded by save_shards at
+    training time). With none of the three there is nothing to bind
+    the pack to, and assembly refuses (BaseBindingError) rather than
+    emit an unbound pack.
     """
     with open(os.path.join(shards_dir, "run_manifest.json")) as f:
         run = json.load(f)
     if run.get("format_version") != 1:
         raise ValueError(f"unsupported shard format_version: "
                          f"{run.get('format_version')}")
+    if base_dir is not None:
+        fingerprint = fingerprint_base_dir(base_dir)
+        algorithm = ALGO_BASE_FILES
+    elif base_weights_hash is not None:
+        fingerprint = base_weights_hash
+        algorithm = ALGO_FROZEN_PARAMS
+    elif run.get("base_weights_hash"):
+        fingerprint = run["base_weights_hash"]
+        algorithm = ALGO_FROZEN_PARAMS
+    else:
+        raise BaseBindingError(
+            "cannot assemble a bound pack: the run manifest records "
+            "no base_weights_hash and no base_dir was given; a pack "
+            "must be bound to the exact base it was trained against "
+            "(fail closed)")
     shard_entries = run["shards"]
     if experts is None:
         experts = list(shard_entries)
@@ -174,7 +232,9 @@ def save_pack_from_shards(shards_dir, out_dir, base_model_id,
     cfg_dict = dict(run["config"])
     manifest = {
         "base_model_id": base_model_id,
-        "base_weights_hash": base_weights_hash,
+        "base_weights_hash": fingerprint,
+        "base_fingerprint": fingerprint,
+        "base_fingerprint_algorithm": algorithm,
         "arch": {"num_layers": num_layers, "hidden_size": hidden,
                  "expert_intermediate": expert_inter},
         "config": cfg_dict,
@@ -185,25 +245,35 @@ def save_pack_from_shards(shards_dir, out_dir, base_model_id,
     return _write_pack(out_dir, tensors, manifest)
 
 
-def load_pack(model, pack_dir, base_model_id=None, base_weights_hash=None):
+def load_pack(model, pack_dir, base_model_id=None, base_weights_hash=None,
+              base_dir=None):
     """Load a pack into a grafted model.
 
-    Refuses (ValueError) when the manifest's base binding does not match
-    the expected base_model_id / base_weights_hash given here. Copies
-    the pack tensors into the model's banks (router rows land in the
-    rows of the pack's experts) and sets absent masking for every expert
-    not in the pack. Returns the manifest.
+    The pack's base binding is verified FIRST, fail closed (see
+    ginobili.binding): the manifest must carry a base fingerprint,
+    and it must match the base actually in hand — recomputed from
+    this model's frozen weights for a frozen-params-bound pack, or
+    from base_dir for a base-files-bound pack (base_dir is required
+    then; an unverifiable pack is a refused pack). There is no way
+    to skip the check. The base_model_id / base_weights_hash
+    arguments remain as additional caller assertions on top of it.
+
+    On success, copies the pack tensors into the model's banks
+    (router rows land in the rows of the pack's experts) and sets
+    absent masking for every expert not in the pack. Returns the
+    manifest.
     """
     with open(os.path.join(pack_dir, PACK_JSON)) as f:
         manifest = json.load(f)
     if manifest.get("format_version") != PACK_FORMAT_VERSION:
         raise ValueError(f"unsupported pack format_version: "
                          f"{manifest.get('format_version')}")
-    if base_weights_hash is not None and \
-            manifest["base_weights_hash"] != base_weights_hash:
-        raise ValueError(
-            f"pack is bound to base weights hash "
-            f"{manifest['base_weights_hash']}, expected {base_weights_hash}")
+    stored, _algorithm = manifest_binding(manifest)
+    if base_weights_hash is not None and stored != base_weights_hash:
+        raise BaseBindingError(
+            f"pack is bound to base fingerprint {stored}, "
+            f"expected {base_weights_hash}")
+    verify_pack_binding(manifest, model=model, base_dir=base_dir)
     if base_model_id is not None and manifest["base_model_id"] != base_model_id:
         raise ValueError(
             f"pack is bound to base model {manifest['base_model_id']}, "
