@@ -9,7 +9,8 @@ from ginobili.config import GinobiliConfig
 from ginobili.data import EXPERTS, collate, expert_target
 from ginobili.gates import (gate0_identity, gate1_awakening, gate2_ablation,
                             gate3_collaboration, gate4_context,
-                            gate5_generation, heldout_tripwire)
+                            gate5_generation, heldout_tripwire,
+                            summarize_verdicts)
 from ginobili.graft import graft_model, iter_banks, set_top_k
 from ginobili.model import build_grafted_model
 from ginobili.train import expert_weight_movement
@@ -476,3 +477,219 @@ def test_gate5_real_model_mechanics():
     assert per["tokens"][-1] == EOS or per["length"] == 8
     # Model restored to its prior mode (train by default).
     assert model.training is True
+
+
+# ------------------------------------------------------- verdict taxonomy
+
+def _tamper_routing(model, layer_idx, mode, on_calls):
+    """Compromise one bank's routing telemetry on chosen forwards.
+
+    The wrapped forward still computes honestly (the losses are real);
+    only the recorded ``last_routing`` is afterwards cleared
+    (``mode="missing"``) or rolled back to the previous forward's
+    object (``mode="stale"``). Returns a restore function.
+    """
+    core = model.model if hasattr(model, "model") else model
+    mlp = core.layers[layer_idx].mlp
+    orig_forward = mlp.forward
+    state = {"calls": 0}
+
+    def wrapped(z, **kwargs):
+        prev = mlp.last_routing
+        out = orig_forward(z, **kwargs)
+        state["calls"] += 1
+        if state["calls"] in on_calls:
+            mlp.last_routing = None if mode == "missing" else prev
+        return out
+
+    mlp.forward = wrapped
+
+    def restore():
+        mlp.forward = orig_forward
+
+    return restore
+
+
+def _gate3_ready_model():
+    model = grafted(seed=0)
+    for idx in (0, 2, 5):
+        wake_expert(model, idx, scale=0.3, seed=10 + idx)
+    return model
+
+
+def _gate3_batches():
+    return [generic_batch(seed=21), generic_batch(seed=22),
+            generic_batch(seed=23)]
+
+
+def test_taxonomy_gate3_invalid_when_bank_evidence_missing_one_batch():
+    # (a) The full arm's loss genuinely beats the single arm's, but
+    # bank 0 produced no routing evidence for the second batch: the
+    # old union-of-k readback would have seen k=6 from the other
+    # batches and passed this. Under the taxonomy it is INVALID.
+    model = _gate3_ready_model()
+    restore = _tamper_routing(model, 0, "missing", on_calls={2})
+    try:
+        verdict = gate3_collaboration(model, _gate3_batches(),
+                                      k_full=6, k_single=1)
+    finally:
+        restore()
+    assert verdict["metrics"]["loss_k_full"] < verdict["metrics"]["loss_k_single"]
+    assert verdict["status"] == "INVALID"
+    assert verdict["pass"] is False
+    assert verdict["details"]["integrity"]["verified"] is False
+    assert verdict["details"]["fixed_k_verified"] is False
+    ev = verdict["details"]["routing_evidence"]["full"]
+    assert ev["evidence_complete"] is False
+    assert ev["per_batch"][0]["missing_banks"] == []
+    assert ev["per_batch"][1]["missing_banks"] == [0]
+    assert ev["per_batch"][1]["bank_ks"][1] == [6]
+    # The single arm's evidence stayed complete and fresh.
+    assert verdict["details"]["routing_evidence"]["single"]["evidence_complete"] is True
+
+
+def test_taxonomy_gate3_invalid_when_bank_evidence_stale_one_batch():
+    # (b) Same shape, but the bank's telemetry for batch 2 is the
+    # object written by batch 1's forward: present, plausible, and
+    # stale. Freshness is per bank per batch, so this is INVALID too.
+    model = _gate3_ready_model()
+    restore = _tamper_routing(model, 0, "stale", on_calls={2})
+    try:
+        verdict = gate3_collaboration(model, _gate3_batches(),
+                                      k_full=6, k_single=1)
+    finally:
+        restore()
+    assert verdict["metrics"]["loss_k_full"] < verdict["metrics"]["loss_k_single"]
+    assert verdict["status"] == "INVALID"
+    assert verdict["pass"] is False
+    ev = verdict["details"]["routing_evidence"]["full"]
+    assert ev["evidence_complete"] is False
+    assert ev["per_batch"][1]["stale_banks"] == [0]
+    assert ev["per_batch"][1]["missing_banks"] == []
+    assert ev["per_batch"][2]["stale_banks"] == []
+
+
+class NaNLossModel(torch.nn.Module):
+    """Stub LM whose loss is NaN: the measurement itself is broken."""
+
+    def __init__(self):
+        super().__init__()
+        self.anchor = torch.nn.Parameter(torch.zeros(1))
+        self.layers = []  # no grafted layers for iter_banks to walk
+
+    def forward(self, input_ids, labels=None):
+        return SimpleNamespace(logits=None, loss=torch.tensor(float("nan")))
+
+
+def test_taxonomy_nonfinite_loss_is_invalid_gate4_and_tripwire():
+    # (c) A non-finite loss is a compromised measurement, not a
+    # legitimate architectural failure: INVALID, never FAIL.
+    def make_batch(length):
+        return generic_batch(seed=100 + length, seq_len=length,
+                             batch_size=1)
+
+    v4 = gate4_context(NaNLossModel(), make_batch, lengths=(16, 64))
+    assert v4["status"] == "INVALID"
+    assert v4["pass"] is False
+    assert v4["metrics"]["all_finite"] is False
+
+    vt = heldout_tripwire(NaNLossModel(), [generic_batch(seed=31)])
+    assert vt["status"] == "INVALID"
+    assert vt["pass"] is False
+    assert vt["metrics"]["delta"] != vt["metrics"]["delta"]  # NaN retained
+
+
+def test_taxonomy_nonfinite_loss_is_invalid_gate2():
+    # (c) Gate 2 with complete data for every expert: without the NaN
+    # this exact setup is an honest FAIL (zero-init experts earn
+    # nothing); a single non-finite supplied loss makes it INVALID.
+    model = grafted(seed=2)
+    batches = {name: [make_batch_for_expert(name, seed=11)]
+               for name in EXPERTS}
+    control = gate2_ablation(model, batches, threshold=0.0)
+    assert control["status"] == "FAIL"
+    assert control["pass"] is False
+
+    verdict = gate2_ablation(
+        model, batches,
+        base_loss_by_expert={"Syntax": float("nan")}, threshold=0.0)
+    assert verdict["status"] == "INVALID"
+    assert verdict["pass"] is False
+    delta = verdict["details"]["per_expert"]["Syntax"]["delta"]
+    assert delta != delta  # the NaN measurement is retained, not hidden
+
+
+def test_taxonomy_status_on_honest_verdicts():
+    # (d) Honest controls keep their plain meanings: PASS when the
+    # criterion holds on sound evidence, FAIL when it does not.
+    torch.manual_seed(0)
+    stock = LlamaForCausalLM(tiny_config())
+    grafted_copy = copy.deepcopy(stock)
+    graft_model(grafted_copy, GINO)
+    v0 = gate0_identity(stock, grafted_copy,
+                        [torch.randint(0, 256, (8,))])
+    assert v0["status"] == "PASS" and v0["pass"] is True
+    assert v0["details"]["integrity"] == {"verified": True, "problems": []}
+
+    v1 = gate1_awakening(grafted())
+    assert v1["status"] == "FAIL" and v1["pass"] is False
+    assert v1["details"]["integrity"]["verified"] is True
+
+    v3 = gate3_collaboration(_gate3_ready_model(), _gate3_batches(),
+                             k_full=6, k_single=1)
+    assert v3["status"] == "PASS" and v3["pass"] is True
+    assert v3["details"]["routing_evidence"]["full"]["evidence_complete"] is True
+
+    v5 = gate5_generation(
+        ScriptedModel({t: t + 1 for t in range(10, 60)}, default=60),
+        [[10]], eos_id=EOS, max_new_tokens=8)
+    assert v5["status"] == "FAIL" and v5["pass"] is False
+
+    # No evidence at all is INVALID, not FAIL.
+    assert gate3_collaboration(grafted(), [])["status"] == "INVALID"
+    assert heldout_tripwire(grafted(), [])["status"] == "INVALID"
+    assert gate5_generation(grafted(), [], eos_id=EOS)["status"] == "INVALID"
+
+
+def test_summarize_verdicts_excludes_invalid_but_retains_measurements():
+    # (e) Aggregation: INVALID counts in neither the numerator nor
+    # the denominator of the pass rate, but its record -- metrics
+    # included -- is retained for forensics.
+    awake = grafted()
+    g = torch.Generator().manual_seed(5)
+    with torch.no_grad():
+        for _, bank in iter_banks(awake):
+            for expert in bank.experts:
+                w = expert.down_proj.weight
+                w.add_(torch.randn(w.shape, generator=g) * 0.01)
+    pass_result = gate1_awakening(awake)
+    assert pass_result["status"] == "PASS"
+    fail_result = gate1_awakening(grafted())
+    assert fail_result["status"] == "FAIL"
+
+    model = _gate3_ready_model()
+    restore = _tamper_routing(model, 0, "missing", on_calls={2})
+    try:
+        invalid_result = gate3_collaboration(model, _gate3_batches(),
+                                             k_full=6, k_single=1)
+    finally:
+        restore()
+    assert invalid_result["status"] == "INVALID"
+
+    summary = summarize_verdicts([pass_result, fail_result, invalid_result])
+    assert summary["counts"] == {"PASS": 1, "FAIL": 1, "INVALID": 1}
+    assert summary["admissible"] == 2
+    assert summary["passed"] == 1
+    assert summary["pass_rate"] == 0.5
+    assert summary["overall_pass"] is False
+    assert len(summary["invalid"]) == 1
+    inv = summary["invalid"][0]
+    assert inv["gate"] == 3
+    assert inv["metrics"]["loss_k_full"] is not None
+    assert inv["metrics"]["loss_k_single"] is not None
+    assert inv["details"]["routing_evidence"]["full"]["per_batch"][1]["missing_banks"] == [0]
+
+    clean = summarize_verdicts([pass_result])
+    assert clean["overall_pass"] is True and clean["pass_rate"] == 1.0
+    empty = summarize_verdicts([])
+    assert empty["pass_rate"] is None and empty["overall_pass"] is False
