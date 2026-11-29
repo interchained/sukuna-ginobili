@@ -67,32 +67,64 @@ def expert_target(record: dict) -> torch.Tensor:
     return target
 
 
+def tokenize_fn_for(tokenizer):
+    """Build a special-token-free tokenize callable for a tokenizer.
+
+    Accepts an HF-style tokenizer (uses encode with
+    add_special_tokens=False, so no per-segment BOS) or a plain callable
+    (used as-is). Special tokens are the dataset's job, never the
+    tokenizer's: run 1's driver wrapped plain `tokenizer.encode`, which
+    stamped a BOS at the start of every segment.
+    """
+    if hasattr(tokenizer, "encode"):
+        def _tok(text: str):
+            try:
+                return list(tokenizer.encode(text, add_special_tokens=False))
+            except TypeError:
+                return list(tokenizer.encode(text))
+        return _tok
+    if callable(tokenizer):
+        return tokenizer
+    raise TypeError("tokenizer must be callable or expose .encode(text)")
+
+
 class GinobiliDataset(Dataset):
     """Tokenizes rendered records; `tokenize` maps text -> list[int].
 
-    `tokenize` must not add special tokens. When `bos_id` is given, one
-    BOS opens the record (masked from the loss). When `eos_id` is given,
-    a supervised EOS closes every assistant segment, teaching the model
-    to end its turns.
+    `tokenize` must not add special tokens (see tokenize_fn_for). When
+    `bos_id` is given, one BOS opens the record (masked from the loss).
+    When `eos_id` is given, a supervised EOS closes every assistant
+    segment, teaching the model to end its turns.
+
+    Truncation at `max_len` cuts at segment boundaries: a segment is
+    included whole (with its EOS) or not at all, so training never sees
+    an unterminated assistant span. The single exception is a first
+    segment longer than max_len by itself, which is hard-cut.
     """
 
     def __init__(self, records: list[dict], tokenize, max_len: int = 2048,
                  bos_id: int = None, eos_id: int = None):
         self.examples = []
         for record in records:
-            ids, labels = [], []
-            if bos_id is not None:
-                ids.append(bos_id)
-                labels.append(-100)
+            chunks = []
             for text, is_assistant in render_record(record):
                 seg = tokenize(text)
-                ids.extend(seg)
-                labels.extend(seg if is_assistant else [-100] * len(seg))
+                seg_labels = list(seg) if is_assistant else [-100] * len(seg)
                 if is_assistant and eos_id is not None:
-                    ids.append(eos_id)
-                    labels.append(eos_id)
-            if len(ids) > max_len:
-                ids, labels = ids[:max_len], labels[:max_len]
+                    seg = seg + [eos_id]
+                    seg_labels = seg_labels + [eos_id]
+                chunks.append((seg, seg_labels))
+            limit = max_len - (1 if bos_id is not None else 0)
+            ids, labels = [], []
+            for seg, seg_labels in chunks:
+                if len(ids) + len(seg) > limit:
+                    if not ids:
+                        ids, labels = seg[:limit], seg_labels[:limit]
+                    break
+                ids.extend(seg)
+                labels.extend(seg_labels)
+            if bos_id is not None:
+                ids, labels = [bos_id] + ids, [-100] + labels
             self.examples.append({
                 "input_ids": ids,
                 "labels": labels,
