@@ -50,7 +50,12 @@ class ExpertBank(nn.Module):
         self.absent: frozenset[int] = frozenset()
 
     def _effective_k(self, probs: torch.Tensor, top_k: int, full_court: bool) -> torch.Tensor:
-        """Per-token k: full court forces max; otherwise widen when unsure."""
+        """Per-token k: full court forces max; otherwise widen when unsure.
+
+        At the locked run-2 default (widen_threshold = 0) widening never
+        fires and k is exactly the requested top_k for every token,
+        matching the llama.cpp runtime's fixed-k graph.
+        """
         cfg = self.config
         n = cfg.num_experts
         if full_court:

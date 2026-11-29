@@ -5,8 +5,9 @@ against the grafted model's GraftedMLP forward.
 Reference math (from the doc):
     y = F_frozen(z) + sum_{i in TopK} p_i * E_i(z)
     p = softmax(router(z)); selected experts weighted by RAW probs
-    (no renormalization over top-k); widen k while the top-k mass is
-    below 0.55 (steps continue while widened mass < 0.80), up to 12.
+    (no renormalization over top-k); k is FIXED per token (run-2 spec
+    lock, 2026-11-29: adaptive widening disabled, widen_threshold = 0,
+    so trainer, gates, and the llama.cpp runtime serve the same k).
     E_i(z) = W_d ( SiLU(W_g z) * (W_u z) ); F_frozen is Llama's SwiGLU MLP.
 """
 import torch
@@ -15,7 +16,6 @@ from transformers import LlamaConfig, LlamaForCausalLM
 
 from ginobili import GinobiliConfig, graft_model
 
-WIDEN_THRESHOLD = 0.55
 FULL_COURT_K = 12
 N_EXPERTS = 12
 
@@ -32,14 +32,6 @@ def reference_mlp(mlp, z, top_k=6, full_court=False):
     else:
         ks = torch.full(probs.shape[:-1], min(top_k, N_EXPERTS),
                         dtype=torch.long)
-        sorted_probs, _ = probs.sort(dim=-1, descending=True)
-        base_mass = sorted_probs[..., :min(top_k, N_EXPERTS)].sum(dim=-1)
-        unsure = base_mass < WIDEN_THRESHOLD
-        for cand in range(min(top_k, N_EXPERTS) + 1, FULL_COURT_K + 1):
-            widen = unsure & (sorted_probs[..., :cand].sum(dim=-1)
-                              < WIDEN_THRESHOLD + 0.25)
-            ks = torch.where(widen, torch.full_like(ks, cand), ks)
-            unsure = unsure & widen
     max_k = int(ks.max())
     vals, idx = probs.topk(max_k, dim=-1)
 
@@ -94,3 +86,25 @@ def test_parity_full_court():
         ref = reference_mlp(layer.mlp, z, full_court=True)
         assert torch.allclose(got, ref, atol=1e-6), (
             f"max diff {(got - ref).abs().max()}")
+
+
+def test_fixed_k_under_uncertainty():
+    # Run-2 spec lock regression: with a dead-flat router (uniform
+    # probs, top-6 mass = 0.5), run 1's widening drafted extra experts
+    # on every token while the runtime served a fixed 6. Under the
+    # locked default the bank must serve exactly the requested k.
+    from ginobili.experts import ExpertBank
+    torch.manual_seed(0)
+    bank = ExpertBank(64, GinobiliConfig(expert_intermediate=32))
+    with torch.no_grad():
+        bank.router.weight.zero_()
+    _, routing = bank(torch.randn(2, 5, 64))
+    assert set(routing["k"].unique().tolist()) == {6}
+    # The knob still exists for a future both-sides implementation:
+    # an explicit 0.55 threshold widens on the same flat router.
+    bank_w = ExpertBank(64, GinobiliConfig(expert_intermediate=32,
+                                           widen_threshold=0.55))
+    with torch.no_grad():
+        bank_w.router.weight.zero_()
+    _, routing_w = bank_w(torch.randn(2, 5, 64))
+    assert int(routing_w["k"].max()) > 6

@@ -28,10 +28,13 @@ y = x + F_frozen(z) + sum_{i in TopK(z)} p_i * E_i(z)
   selected (default `k = top_k = 6` of 12). Selected experts are
   weighted by their **raw softmax probabilities** — the weights are
   **not** renormalized over the top-k set.
-- Adaptive widening: if the selected top-k probability mass for a
-  token is below `widen_threshold` (0.55), `k` widens step by step
-  toward full court (12) while the widened mass stays below
-  `widen_threshold + 0.25`.
+- Adaptive widening: DISABLED in the locked run-2 spec
+  (`widen_threshold = 0`): k is fixed per token, identical in the
+  trainer, the gates, and the llama.cpp runtime. (Run 1 trained with
+  widening at 0.55 while the runtime served fixed k — a train/serve
+  skew. The mechanism remains in the code, inert at threshold 0, and
+  may only be re-enabled once the runtime implements it and the pack
+  carries the threshold.)
 - Full court: with `full_court=True`, every expert is selected
   (`k = 12`).
 
