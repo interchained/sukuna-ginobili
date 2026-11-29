@@ -96,19 +96,25 @@ class GinobiliDataset(Dataset):
     When `eos_id` is given, a supervised EOS closes every assistant
     segment, teaching the model to end its turns.
 
-    Truncation at `max_len` cuts at segment boundaries: a segment is
-    included whole (with its EOS) or not at all, so training never sees
-    an unterminated assistant span. The single exception is a first
-    segment longer than max_len by itself, which is hard-cut. Records
-    that lose segments to truncation are counted in
-    `truncated_records` and logged at build time -- run 1's cuts were
-    silent, which hid exactly how much of the corpus was affected.
+    A record whose segments exceed `max_len` is SPLIT at segment
+    boundaries into multiple examples instead of losing its tail:
+    every segment appears in exactly one emitted example, in order,
+    each example carries the single BOS stamp, and every assistant
+    segment keeps its supervised EOS, so training never sees an
+    unterminated assistant span. The single remaining loss is a
+    segment longer than max_len by itself, which is hard-cut.
+    Overflow is counted (`truncated_records`, `split_records`,
+    `hard_cut_segments`) and logged at build time -- run 1's cuts
+    were silent, and its dropped tails were invisible.
     """
 
     def __init__(self, records: list[dict], tokenize, max_len: int = 2048,
                  bos_id: int = None, eos_id: int = None):
         self.examples = []
         self.truncated_records = 0
+        self.split_records = 0
+        self.hard_cut_segments = 0
+        split_examples = 0
         for record in records:
             chunks = []
             for text, is_assistant in render_record(record):
@@ -119,30 +125,47 @@ class GinobiliDataset(Dataset):
                     seg_labels = seg_labels + [eos_id]
                 chunks.append((seg, seg_labels))
             limit = max_len - (1 if bos_id is not None else 0)
+            target = expert_target(record)
+            packed = []
             ids, labels = [], []
-            truncated = False
+            hard_cut = False
             for seg, seg_labels in chunks:
-                if len(ids) + len(seg) > limit:
-                    if not ids:
-                        ids, labels = seg[:limit], seg_labels[:limit]
-                    truncated = True
-                    break
+                if len(seg) > limit:
+                    if ids:
+                        packed.append((ids, labels))
+                        ids, labels = [], []
+                    packed.append((seg[:limit], seg_labels[:limit]))
+                    self.hard_cut_segments += 1
+                    hard_cut = True
+                    continue
+                if ids and len(ids) + len(seg) > limit:
+                    packed.append((ids, labels))
+                    ids, labels = [], []
                 ids.extend(seg)
                 labels.extend(seg_labels)
-            if truncated:
+            if ids or not packed:
+                packed.append((ids, labels))
+            if len(packed) > 1:
+                self.split_records += 1
+            if len(packed) > 1 or hard_cut:
                 self.truncated_records += 1
-            if bos_id is not None:
-                ids, labels = [bos_id] + ids, [-100] + labels
-            self.examples.append({
-                "input_ids": ids,
-                "labels": labels,
-                "expert_target": expert_target(record),
-            })
+                split_examples += len(packed)
+            for ex_ids, ex_labels in packed:
+                if bos_id is not None:
+                    ex_ids = [bos_id] + ex_ids
+                    ex_labels = [-100] + ex_labels
+                self.examples.append({
+                    "input_ids": ex_ids,
+                    "labels": ex_labels,
+                    "expert_target": target,
+                })
         if self.truncated_records:
             print(f"[dataset] {self.truncated_records} of {len(records)} "
                   f"records truncated at max_len={max_len} "
-                  f"(segment-boundary cut; dropped segments are not "
-                  f"trained on)", flush=True)
+                  f"(split at segment boundaries into {split_examples} "
+                  f"examples, {self.split_records} records split, "
+                  f"{self.hard_cut_segments} segments hard-cut; no "
+                  f"segments dropped)", flush=True)
 
     def __len__(self):
         return len(self.examples)
