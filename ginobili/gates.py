@@ -174,23 +174,51 @@ class _ExpertsDisabled:
         return False
 
 
-def _routing_ks(model, batch, device) -> list:
-    """Sorted unique per-token k values the banks actually served.
+def _routing_ks_snapshot(model) -> set:
+    """Per-token k values from the banks' most recent forward.
 
-    Runs one forward over ``batch`` and reads each grafted layer's
-    ``last_routing["k"]`` -- the ground truth for whether a requested
-    k was honoured or silently widened.
+    Reads each grafted layer's ``last_routing["k"]`` -- the ground
+    truth for whether a requested k was honoured or silently widened.
     """
-    b = _move_batch(batch, device)
-    with torch.no_grad():
-        model(input_ids=b["input_ids"])
     ks = set()
     core = model.model if hasattr(model, "model") else model
     for layer in getattr(core, "layers", []):
         routing = getattr(getattr(layer, "mlp", None), "last_routing", None)
         if routing is not None:
             ks.update(int(v) for v in routing["k"].flatten().tolist())
-    return sorted(ks)
+    return ks
+
+
+def _routing_ks(model, batch, device) -> list:
+    """Sorted unique per-token k values the banks actually served.
+
+    Runs one forward over ``batch`` and reads back the routing it
+    produced (see ``_routing_ks_snapshot``).
+    """
+    b = _move_batch(batch, device)
+    with torch.no_grad():
+        model(input_ids=b["input_ids"])
+    return sorted(_routing_ks_snapshot(model))
+
+
+def _mean_loss_and_routing_ks(model, batches, device):
+    """Mean loss over ``batches`` + every k served across ALL of them.
+
+    Like ``_mean_loss``, but the routing readback is snapshotted after
+    every batch's forward, not just the first: routing is data-
+    dependent, so a regression that widens k only on later batches
+    must still show up in the returned k set.
+    """
+    losses = []
+    ks = set()
+    with torch.no_grad():
+        for batch in batches:
+            b = _move_batch(batch, device)
+            out = model(input_ids=b["input_ids"], labels=b["labels"])
+            losses.append(float(out.loss.detach().cpu()))
+            ks.update(_routing_ks_snapshot(model))
+    mean = (sum(losses) / len(losses)) if losses else float("nan")
+    return mean, sorted(ks)
 
 
 # ------------------------------------------------------------------ gates
@@ -352,9 +380,14 @@ def gate3_collaboration(model, batches, k_full: int = 6, k_single: int = 1):
     (``widen_threshold`` pinned to 0.0 on every bank config, restored
     afterwards) regardless of the ambient config, and the effective
     per-token k served by each arm is read back from the banks' routing
-    and reported as ``effective_k_full`` / ``effective_k_single``. With
-    widening live, run 1's "k=1" arm actually served per-token k up to
-    full court on most tokens, so the comparison measured nothing.
+    across EVERY evaluated batch and reported as ``effective_k_full`` /
+    ``effective_k_single``. The verdict fails closed: it passes only if
+    the readback verifies both arms served exactly the requested k for
+    every batch (``fixed_k_verified``) AND the loss condition holds --
+    a routing regression that widened k mid-gate could otherwise
+    improve the full arm's loss and produce a misleading green gate.
+    With widening live, run 1's "k=1" arm actually served per-token k
+    up to full court on most tokens, so the comparison measured nothing.
     """
     batches = list(batches) if batches else []
     device = _model_device(model)
@@ -370,16 +403,16 @@ def gate3_collaboration(model, batches, k_full: int = 6, k_single: int = 1):
     with _EvalMode(model), _FixedK(model):
         try:
             set_top_k(model, k_full)
-            loss_full = _mean_loss(model, batches, device)
-            effective_full = _routing_ks(model, batches[0], device)
+            loss_full, effective_full = _mean_loss_and_routing_ks(
+                model, batches, device)
             set_top_k(model, k_single)
-            loss_single = _mean_loss(model, batches, device)
-            effective_single = _routing_ks(model, batches[0], device)
+            loss_single, effective_single = _mean_loss_and_routing_ks(
+                model, batches, device)
         finally:
             set_top_k(model, None)
-    passed = bool(loss_full < loss_single)
     fixed_k_verified = (effective_full == [k_full]
                          and effective_single == [k_single])
+    passed = bool(fixed_k_verified and loss_full < loss_single)
     return {
         "gate": 3,
         "pass": passed,
@@ -394,7 +427,7 @@ def gate3_collaboration(model, batches, k_full: int = 6, k_single: int = 1):
             "effective_k_single": effective_single,
         },
         "details": {
-            "criterion": "loss_k_full < loss_k_single",
+            "criterion": "fixed_k_verified and loss_k_full < loss_k_single",
             "widen_threshold_forced": 0.0,
             "fixed_k_verified": fixed_k_verified,
         },

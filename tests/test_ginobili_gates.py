@@ -231,6 +231,70 @@ def test_gate3_forces_fixed_k_under_widening_config():
     assert max(served) > 1
 
 
+def test_gate3_honest_fixed_k_passes_when_loss_condition_holds():
+    # Control for the fail-closed verdict: with honest fixed-k routing
+    # and the full arm's loss below the single arm's, Gate 3 passes.
+    model = grafted(seed=0)
+    for idx in (0, 2, 5):
+        wake_expert(model, idx, scale=0.3, seed=10 + idx)
+    batches = [generic_batch(seed=21), generic_batch(seed=22),
+               generic_batch(seed=23)]
+    verdict = gate3_collaboration(model, batches, k_full=6, k_single=1)
+    assert verdict["metrics"]["effective_k_full"] == [6]
+    assert verdict["metrics"]["effective_k_single"] == [1]
+    assert verdict["details"]["fixed_k_verified"] is True
+    assert verdict["metrics"]["loss_k_full"] < verdict["metrics"]["loss_k_single"]
+    assert verdict["pass"] is True
+
+
+def test_gate3_fails_closed_when_widening_sneaks_into_later_batch():
+    # Regression (Oracle review of PR #7): the verdict must fail closed
+    # on the fixed-k verification, and the readback must cover every
+    # batch. Here widening sneaks back on for ONLY the full arm's last
+    # batch (a forward hook flips the shared config's threshold after
+    # the second forward, restoring it before the single arm) -- a
+    # first-batch-only readback would see a clean k=6. The full arm's
+    # loss still beats the single arm's, so under the old verdict
+    # (loss comparison alone) this gate would have gone green.
+    model = grafted(seed=0)
+    for idx in (0, 2, 5):
+        wake_expert(model, idx, scale=0.3, seed=10 + idx)
+    batches = [generic_batch(seed=21), generic_batch(seed=22),
+               generic_batch(seed=23)]
+    configs, seen = [], set()
+    for _, bank in iter_banks(model):
+        if id(bank.config) not in seen:
+            seen.add(id(bank.config))
+            configs.append(bank.config)
+    forwards = {"n": 0}
+
+    def sneak_widening(module, args, output):
+        forwards["n"] += 1
+        if forwards["n"] == len(batches) - 1:
+            for cfg in configs:
+                cfg.widen_threshold = 0.99
+        elif forwards["n"] == len(batches):
+            for cfg in configs:
+                cfg.widen_threshold = 0.0
+
+    handle = model.register_forward_hook(sneak_widening)
+    try:
+        verdict = gate3_collaboration(model, batches, k_full=6, k_single=1)
+    finally:
+        handle.remove()
+    # The loss condition held -- the fail comes from verification alone.
+    assert verdict["metrics"]["loss_k_full"] < verdict["metrics"]["loss_k_single"]
+    # The later batch's widening was caught; the single arm stayed honest.
+    assert verdict["metrics"]["effective_k_full"] != [6]
+    assert max(verdict["metrics"]["effective_k_full"]) > 6
+    assert verdict["metrics"]["effective_k_single"] == [1]
+    assert verdict["details"]["fixed_k_verified"] is False
+    assert verdict["pass"] is False
+    # The ambient config value survived the gate untouched.
+    for _, bank in iter_banks(model):
+        assert bank.config.widen_threshold == 0.0
+
+
 # ---------------------------------------------------------------- Gate 4
 
 def test_gate4_mechanics():
