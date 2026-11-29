@@ -77,3 +77,39 @@ def test_k_sampling_runs():
                        k_choices=(2, 6, 12), seed=3)
     assert {log["k"] for log in logs} <= {2, 6, 12}
     assert all(log["loss"] == log["loss"] for log in logs)  # finite
+
+
+def test_bos_once_and_eos_supervised():
+    # Run-1 regression: training sequences carried a BOS per segment and
+    # no EOS anywhere, so the model never learned to stop. The dataset
+    # now owns special tokens: one BOS per record, supervised EOS after
+    # every assistant segment. Ids 256/257 sit outside the byte range.
+    ds = GinobiliDataset(RECORDS, byte_tokenize, bos_id=256, eos_id=257)
+    ex0 = ds[0]
+    assert ex0["input_ids"][0] == 256
+    assert ex0["input_ids"].count(256) == 1
+    assert ex0["labels"][0] == -100  # BOS is not supervised
+    assert ex0["input_ids"].count(257) == 1  # one assistant message
+    assert all(lab == 257 for t, lab in zip(ex0["input_ids"], ex0["labels"])
+               if t == 257)  # EOS carries loss
+    ex2 = ds[2]
+    assert ex2["input_ids"].count(257) == 2  # tool_call + final answer
+    plain = GinobiliDataset(RECORDS, byte_tokenize)
+    assert 257 not in plain[0]["input_ids"]  # defaults unchanged
+
+
+def test_routing_supervision_seq_len_invariant():
+    # Regression guard: the routing KL must be a per-token mean. Under
+    # the old batchmean reduction it grew linearly with sequence length
+    # and swamped the LM loss in the combined objective.
+    from ginobili.experts import routing_supervision_loss
+    torch.manual_seed(0)
+    probs = torch.softmax(torch.randn(2, 4, 12), dim=-1)
+    base_targets = torch.zeros(2, 12)
+    base_targets[:, 3] = 1.0
+    short = routing_supervision_loss(
+        probs, base_targets.unsqueeze(1).expand_as(probs), 0.5)
+    long_probs = probs.repeat(1, 4, 1)
+    long = routing_supervision_loss(
+        long_probs, base_targets.unsqueeze(1).expand_as(long_probs), 0.5)
+    assert torch.allclose(short, long, atol=1e-6), (short, long)

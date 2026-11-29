@@ -8,6 +8,13 @@ Rendering is segment-wise: each message becomes one segment, tokenized
 separately and concatenated. With BPE tokenizers this can differ from
 whole-text tokenization at segment boundaries; acceptable for v1 and
 identical in spirit to the legacy trainer's packing.
+
+The `tokenize` callable must NOT add special tokens (for HF tokenizers,
+wrap with add_special_tokens=False). Special tokens are the dataset's
+job: one BOS at the start of the record when `bos_id` is given, and a
+supervised EOS after every assistant segment when `eos_id` is given, so
+the model learns to end its turns. Run 1 shipped with neither, which
+left the model with a BOS per segment and no stop behavior at all.
 """
 import json
 
@@ -61,16 +68,29 @@ def expert_target(record: dict) -> torch.Tensor:
 
 
 class GinobiliDataset(Dataset):
-    """Tokenizes rendered records; `tokenize` maps text -> list[int]."""
+    """Tokenizes rendered records; `tokenize` maps text -> list[int].
 
-    def __init__(self, records: list[dict], tokenize, max_len: int = 2048):
+    `tokenize` must not add special tokens. When `bos_id` is given, one
+    BOS opens the record (masked from the loss). When `eos_id` is given,
+    a supervised EOS closes every assistant segment, teaching the model
+    to end its turns.
+    """
+
+    def __init__(self, records: list[dict], tokenize, max_len: int = 2048,
+                 bos_id: int = None, eos_id: int = None):
         self.examples = []
         for record in records:
             ids, labels = [], []
+            if bos_id is not None:
+                ids.append(bos_id)
+                labels.append(-100)
             for text, is_assistant in render_record(record):
                 seg = tokenize(text)
                 ids.extend(seg)
                 labels.extend(seg if is_assistant else [-100] * len(seg))
+                if is_assistant and eos_id is not None:
+                    ids.append(eos_id)
+                    labels.append(eos_id)
             if len(ids) > max_len:
                 ids, labels = ids[:max_len], labels[:max_len]
             self.examples.append({
