@@ -44,6 +44,17 @@ def export_pack_gguf(pack_dir: str, out_path: str) -> dict:
     gguf = _import_gguf()
     with open(os.path.join(pack_dir, "pack.json")) as f:
         manifest = json.load(f)
+    # Fail closed, same as the PyTorch loader: a pack with no base
+    # fingerprint must not become a GGUF sidecar, because the
+    # fingerprint is the only thing that binds the sidecar to the
+    # exact base it was trained against (see ginobili.binding and
+    # docs/PACK_FORMAT.md for the runtime contract).
+    fingerprint = manifest.get("base_fingerprint") or \
+        manifest.get("base_weights_hash")
+    if not fingerprint:
+        raise ValueError(
+            "pack carries no base-model fingerprint; refusing to "
+            "export an unbound pack (fail closed)")
     tensors = {k: v.float() for k, v in
                load_file(os.path.join(pack_dir, "pack.safetensors")).items()}
 
@@ -63,6 +74,11 @@ def export_pack_gguf(pack_dir: str, out_path: str) -> dict:
     writer.add_uint32("ginobili.pack.format_version",
                       int(manifest["format_version"]))
     writer.add_string("ginobili.pack.base_model_id", manifest["base_model_id"])
+    writer.add_string("ginobili.pack.base_fingerprint", fingerprint)
+    algorithm = manifest.get("base_fingerprint_algorithm")
+    if algorithm:
+        writer.add_string("ginobili.pack.base_fingerprint_algorithm",
+                          algorithm)
     writer.add_key_value("ginobili.pack.expert_indices",
                          [int(i) for i in indices],
                          gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT32)

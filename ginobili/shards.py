@@ -25,6 +25,9 @@ run_manifest.json:
 
     {"format_version": 1, "step": int, "epoch": int,
      "base_model_id": str | None,
+     "base_weights_hash": <sha256-frozen-params-v1 fingerprint of the
+                           base the run trains against, measured at
+                           checkpoint time; the pack binding source>,
      "config": {GinobiliConfig fields},
      "scheduler": <scheduler state_dict if JSON-safe, else
                    {"lr": float, "last_epoch": int}, else None>,
@@ -45,6 +48,7 @@ import torch
 
 from .data import EXPERTS
 from .graft import iter_banks
+from .model import base_weights_hash
 
 FORMAT_VERSION = 1
 _PROJ_NAMES = ("gate_proj", "up_proj", "down_proj")
@@ -154,6 +158,11 @@ def save_shards(ckpt_dir, model, optimizer, step, epoch, config,
         "step": int(step),
         "epoch": int(epoch),
         "base_model_id": base_model_id,
+        # The base binding, measured from the live model at training
+        # time: save_pack_from_shards stamps it into any pack
+        # assembled from these shards, and load_pack verifies it
+        # fail-closed (see ginobili.binding).
+        "base_weights_hash": base_weights_hash(model),
         "config": config_dict,
         "scheduler": _scheduler_manifest(scheduler),
         "shards": shard_infos,
