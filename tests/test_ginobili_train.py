@@ -113,3 +113,54 @@ def test_routing_supervision_seq_len_invariant():
     long = routing_supervision_loss(
         long_probs, base_targets.unsqueeze(1).expand_as(long_probs), 0.5)
     assert torch.allclose(short, long, atol=1e-6), (short, long)
+
+
+class _FakeHFTokenizer:
+    """Mimics an HF tokenizer whose encode() adds BOS by default."""
+
+    bos_token_id = 999
+    eos_token_id = 998
+
+    def encode(self, text, add_special_tokens=True):
+        ids = list(text.encode("utf-8"))
+        return [self.bos_token_id] + ids if add_special_tokens else ids
+
+
+def test_driver_tokenization_contract():
+    # The run.py wiring path: tokenize_fn_for must strip the per-segment
+    # BOS the HF default would stamp, and the dataset adds exactly one
+    # BOS plus a supervised EOS per assistant segment. Run 1's driver
+    # did neither (its dataset call passed no ids and wrapped plain
+    # encode), reproducing the defect PR #4 fixed at the dataset level.
+    from ginobili import tokenize_fn_for
+    tok = _FakeHFTokenizer()
+    assert 999 not in tokenize_fn_for(tok)("hello")
+    ds = GinobiliDataset(RECORDS, tokenize_fn_for(tok),
+                         bos_id=tok.bos_token_id, eos_id=tok.eos_token_id)
+    ex = ds[0]
+    assert ex["input_ids"][0] == 999
+    assert ex["input_ids"].count(999) == 1
+    assert ex["input_ids"].count(998) == 1  # one assistant segment
+    assert ex["labels"][-1] == 998  # record ends on the supervised EOS
+
+
+def test_truncation_never_strands_eos():
+    # A record that overflows max_len mid-way must truncate at a segment
+    # boundary: the last included assistant segment keeps its EOS, and
+    # no partial later segment leaks in.
+    from ginobili.data import render_record
+    rec = {"id": "t-trunc", "teacher": "Muse", "experts": ["Abacus"],
+           "domain": "mathematics", "language": "en", "type": "chat",
+           "difficulty": 1, "grade": None,
+           "messages": [{"role": "user", "content": "q1"},
+                        {"role": "assistant", "content": "a1"},
+                        {"role": "user", "content": "q2"},
+                        {"role": "assistant", "content": "a2 " * 40}]}
+    segs = render_record(rec)
+    fit = sum(len(byte_tokenize(t)) for t, _ in segs[:2]) + 1  # + EOS
+    ds = GinobiliDataset([rec], byte_tokenize, max_len=fit, eos_id=257)
+    ex = ds[0]
+    assert len(ex["input_ids"]) == fit
+    assert ex["input_ids"][-1] == 257 and ex["labels"][-1] == 257
+    text = bytes(t for t in ex["input_ids"] if t < 256).decode("utf-8")
+    assert "a1" in text and "q2" not in text

@@ -40,7 +40,7 @@ from torch.utils.data import DataLoader
 
 from . import shards as shards_mod
 from .config import GinobiliConfig
-from .data import GinobiliDataset, collate, load_corpus
+from .data import GinobiliDataset, collate, load_corpus, tokenize_fn_for
 from .graft import graft_model, iter_banks, set_top_k
 from .train import _routing_terms
 
@@ -69,12 +69,12 @@ class TrainConfig:
 
 
 def _tokenize_fn(tokenizer):
-    """Accept an object with .encode(text)->ids or a plain callable."""
-    if hasattr(tokenizer, "encode"):
-        return lambda text: list(tokenizer.encode(text))
-    if callable(tokenizer):
-        return tokenizer
-    raise TypeError("tokenizer must be callable or expose .encode(text)")
+    """Special-token-free tokenize callable (see data.tokenize_fn_for).
+
+    Run 1 wrapped plain `tokenizer.encode`, stamping a BOS on every
+    segment; the dataset owns BOS/EOS now and the tokenizer adds none.
+    """
+    return tokenize_fn_for(tokenizer)
 
 
 def _pad_id(tokenizer) -> int:
@@ -137,7 +137,9 @@ def run_training(model, tokenizer, train_cfg: TrainConfig,
     if not records:
         raise ValueError(f"no corpus records found in {train_cfg.corpus_dirs}")
     dataset = GinobiliDataset(records, _tokenize_fn(tokenizer),
-                              max_len=train_cfg.max_len)
+                              max_len=train_cfg.max_len,
+                              bos_id=getattr(tokenizer, "bos_token_id", None),
+                              eos_id=getattr(tokenizer, "eos_token_id", None))
     steps_per_epoch = math.ceil(len(dataset) / train_cfg.batch_size)
     total_steps = steps_per_epoch * train_cfg.epochs
     pad_id = _pad_id(tokenizer)
@@ -197,6 +199,7 @@ def run_training(model, tokenizer, train_cfg: TrainConfig,
 
     model.train()
     final_loss = None
+    final_lm_loss = None
     with open(log_path, "a") as log_file:
         for epoch in range(start_epoch, train_cfg.epochs):
             generator = torch.Generator()
@@ -224,6 +227,7 @@ def run_training(model, tokenizer, train_cfg: TrainConfig,
                 scheduler.step()
                 global_step += 1
                 final_loss = float(loss.detach())
+                final_lm_loss = float(out.loss.detach())
                 lr_now = float(scheduler.get_last_lr()[0])
                 entry = {
                     "step": global_step,
@@ -255,11 +259,13 @@ def run_training(model, tokenizer, train_cfg: TrainConfig,
         "steps_per_epoch": steps_per_epoch,
         "records": len(records),
         "final_loss": final_loss,
+        "final_lm_loss": final_lm_loss,
         "checkpoints": checkpoints,
         "checkpoint_dir": str(ckpt_root),
         "log_path": str(log_path),
         "resumed_from": resume_from,
     }
     print(f"[done] steps={global_step} final_loss={final_loss} "
+          f"final_lm_loss={final_lm_loss} "
           f"checkpoints={checkpoints}", flush=True)
     return summary

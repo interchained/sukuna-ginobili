@@ -11,7 +11,7 @@ Ginobili v1 (architecture lock, 2026-11-26):
 from .config import GinobiliConfig
 from .experts import MicroExpert, ExpertBank, routing_supervision_loss, load_balance_loss
 from .graft import GraftedMLP, graft_model, count_parameters, iter_banks, set_top_k
-from .data import EXPERTS, load_corpus, GinobiliDataset, collate
+from .data import EXPERTS, load_corpus, GinobiliDataset, collate, tokenize_fn_for
 from .train import train_steps, expert_weight_movement
 from .model import build_grafted_model, base_weights_hash
 from .gates import (gate0_identity, gate1_awakening, gate2_ablation,
@@ -35,6 +35,7 @@ __all__ = [
     "EXPERTS",
     "load_corpus",
     "GinobiliDataset",
+    "tokenize_fn_for",
     "collate",
     "train_steps",
     "expert_weight_movement",
