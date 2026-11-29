@@ -9,9 +9,14 @@ class GinobiliConfig:
     top_k: int = 6
     expert_intermediate: int = 512
     full_court_k: int = 12
-    # Adaptive widening: if the selected top-k probability mass for a token
-    # falls below this threshold, widen k for that token (up to full court).
-    widen_threshold: float = 0.55
+    # Adaptive widening is DISABLED (threshold 0) as of the run-2 spec
+    # lock (Mark, 2026-11-29, option 1): training, gates, and the
+    # llama.cpp runtime all serve one fixed k per token. Run 1 trained
+    # with widening on (0.55) while the runtime served fixed k, a
+    # train/serve skew that also made Gate 3's k comparison fictional.
+    # Do not re-enable until the runtime implements widening and the
+    # pack exports the threshold, so both sides read the same value.
+    widen_threshold: float = 0.0
     # Routing supervision: extra probability mass placed on corpus-tagged
     # experts when building the soft target distribution (0 = no supervision,
     # 1 = hard assignment). Spec: encouragement, not dictation.

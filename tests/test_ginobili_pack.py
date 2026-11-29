@@ -196,9 +196,14 @@ def test_gguf_export(tmp_path):
     # GGUF shapes are ggml-ordered (reversed vs torch).
     for layer in range(2):
         assert list(tensors[f"blk.{layer}.ffn_gate_inp.weight"].shape) == [64, 3]
-        assert list(tensors[f"blk.{layer}.ffn_gate_exps.weight"].shape) == [32, 64, 3]
-        assert list(tensors[f"blk.{layer}.ffn_up_exps.weight"].shape) == [32, 64, 3]
-        assert list(tensors[f"blk.{layer}.ffn_down_exps.weight"].shape) == [64, 32, 3]
+        # Converter layout (PR #4): slices stacked untransposed, so
+        # gate/up read [hidden, expert_inter, n_present] in ggml order
+        # and down reads [expert_inter, hidden, n_present]. The old
+        # expectations below described the transposed run-1 layout the
+        # loader refused; this test was not updated when PR #4 landed.
+        assert list(tensors[f"blk.{layer}.ffn_gate_exps.weight"].shape) == [64, 32, 3]
+        assert list(tensors[f"blk.{layer}.ffn_up_exps.weight"].shape) == [64, 32, 3]
+        assert list(tensors[f"blk.{layer}.ffn_down_exps.weight"].shape) == [32, 64, 3]
 
     def kv(key):
         return reader.get_field(key).contents()
