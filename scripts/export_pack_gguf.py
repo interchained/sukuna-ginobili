@@ -44,7 +44,8 @@ def export_pack_gguf(pack_dir: str, out_path: str) -> dict:
     gguf = _import_gguf()
     with open(os.path.join(pack_dir, "pack.json")) as f:
         manifest = json.load(f)
-    tensors = load_file(os.path.join(pack_dir, "pack.safetensors"))
+    tensors = {k: v.float() for k, v in
+               load_file(os.path.join(pack_dir, "pack.safetensors")).items()}
 
     arch = manifest["arch"]
     cfg = manifest["config"]
@@ -75,12 +76,13 @@ def export_pack_gguf(pack_dir: str, out_path: str) -> dict:
         for gguf_name, proj in (("ffn_gate_exps", "gate_proj"),
                                 ("ffn_up_exps", "up_proj"),
                                 ("ffn_down_exps", "down_proj")):
-            # Stacked in ggml layout: each expert's slice is the
-            # transpose of its nn.Linear weight, giving torch-side
-            # shapes gate/up [n_expert, hidden, expert_inter] and
-            # down [n_expert, expert_inter, hidden].
+            # Stacked WITHOUT transposing the slices: the llama.cpp
+            # sidecar loader consumes the converter layout (gate/up
+            # ggml dims [hidden, expert_inter, n_expert], down
+            # [expert_inter, hidden, n_expert]). Transposing here was
+            # the run-1 pack GGUF bug: the loader refused the shapes.
             stacked = torch.stack([
-                tensors[f"layers.{layer}.bank.experts.{e}.{proj}.weight"].t()
+                tensors[f"layers.{layer}.bank.experts.{e}.{proj}.weight"]
                 for e in indices
             ])
             writer.add_tensor(f"blk.{layer}.{gguf_name}.weight",
