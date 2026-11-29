@@ -164,3 +164,26 @@ def test_truncation_never_strands_eos():
     assert ex["input_ids"][-1] == 257 and ex["labels"][-1] == 257
     text = bytes(t for t in ex["input_ids"] if t < 256).decode("utf-8")
     assert "a1" in text and "q2" not in text
+
+
+def test_truncation_is_counted_and_logged(capsys):
+    # The segment-boundary cut above must never be silent: the dataset
+    # counts every record that lost segments and logs the count at
+    # build time, so the operator sees it before training starts.
+    # Run 1's truncation counted and logged nothing.
+    from ginobili.data import render_record
+    rec = {"id": "t-trunc", "teacher": "Muse", "experts": ["Abacus"],
+           "domain": "mathematics", "language": "en", "type": "chat",
+           "difficulty": 1, "grade": None,
+           "messages": [{"role": "user", "content": "q1"},
+                        {"role": "assistant", "content": "a1"},
+                        {"role": "user", "content": "q2"},
+                        {"role": "assistant", "content": "a2 " * 40}]}
+    segs = render_record(rec)
+    fit = sum(len(byte_tokenize(t)) for t, _ in segs[:2]) + 1  # + EOS
+    ds = GinobiliDataset([rec], byte_tokenize, max_len=fit, eos_id=257)
+    assert ds.truncated_records == 1
+    out = capsys.readouterr().out
+    assert "1 of 1 records truncated" in out
+    full = GinobiliDataset(RECORDS, byte_tokenize, bos_id=256, eos_id=257)
+    assert full.truncated_records == 0
