@@ -1,4 +1,4 @@
-"""Ginobili training gates 0-4: structured verdicts.
+"""Ginobili training gates 0-5 plus the held-out tripwire: verdicts.
 
 Every gate returns a dict with at least::
 
@@ -15,14 +15,30 @@ Gate summary:
   Ablation is done with removable forward hooks that zero the expert's
   output -- weights are never mutated.
 - Gate 3 (collaboration): the full formation (``k_full``) must beat a
-  single expert (``k_single``) on mean loss.
+  single expert (``k_single``) on mean loss. Evaluation runs at fixed
+  k: adaptive widening is forced off (threshold 0.0) for the duration
+  of the gate, whatever the ambient config says, and the effective
+  per-token k actually served is read back from the banks' routing and
+  reported -- run 1's Gate 3 compared two differently-*widened* arms
+  and its verdict was uninterpretable.
 - Gate 4 (context endurance): losses must stay finite across sequence
   lengths and the longest-length loss must not grow by more than
   ``max_growth`` (relative) over the shortest-length loss.
+- Gate 5 (generation smoke): greedy generation on fixed prompts must
+  terminate -- EOS emitted within the token budget, not as the first
+  token, and not as a repetition loop. Run 1's gates never generated a
+  single token, so a model that could not produce a terminating
+  sentence passed every gate; the incoherence surfaced only in a
+  manual talk test after the full training run.
+- Held-out tripwire (``heldout_tripwire``, unnumbered): the grafted
+  model's pure lm_loss on held-out batches must not exceed the frozen
+  base's (experts disabled) by more than the configured margin. This
+  is the comparison run 1 never had: a graft trained on a broken
+  objective sits *above* base loss, visibly, from the first checkpoint.
 
 All gates run under ``no_grad`` in ``eval()`` mode (except Gate 1, which
-is a pure weight readout) and restore the model's training mode and any
-top-k override they touched.
+is a pure weight readout) and restore the model's training mode, any
+top-k override, and any config value they touched.
 """
 from __future__ import annotations
 
@@ -102,6 +118,79 @@ class _EvalMode:
             else:
                 m.eval()
         return False
+
+
+class _FixedK:
+    """Force ``widen_threshold = 0.0`` on every bank config; restore after.
+
+    Gate evaluation must serve the fixed k the runtime serves (run-2
+    spec lock). Banks built by one graft share a config object; each
+    distinct config is saved once and restored on exit.
+    """
+
+    def __init__(self, model):
+        self._saved = []
+        seen = set()
+        for _, bank in iter_banks(model):
+            cfg = bank.config
+            if id(cfg) not in seen:
+                seen.add(id(cfg))
+                self._saved.append((cfg, cfg.widen_threshold))
+
+    def __enter__(self):
+        for cfg, _ in self._saved:
+            cfg.widen_threshold = 0.0
+        return self
+
+    def __exit__(self, *exc):
+        for cfg, value in self._saved:
+            cfg.widen_threshold = value
+        return False
+
+
+class _ExpertsDisabled:
+    """Zero every expert's output via removable hooks (the frozen base).
+
+    The grafted model with all expert branches zeroed is exactly the
+    stock backbone (Gate 0's premise), computed on the same weights --
+    no second model instance and no weight mutation.
+    """
+
+    def __init__(self, model):
+        self._model = model
+        self._handles = []
+
+    def __enter__(self):
+        for _, bank in iter_banks(self._model):
+            for expert in bank.experts:
+                self._handles.append(
+                    expert.register_forward_hook(_zero_output_hook))
+        return self
+
+    def __exit__(self, *exc):
+        for h in self._handles:
+            h.remove()
+        self._handles = []
+        return False
+
+
+def _routing_ks(model, batch, device) -> list:
+    """Sorted unique per-token k values the banks actually served.
+
+    Runs one forward over ``batch`` and reads each grafted layer's
+    ``last_routing["k"]`` -- the ground truth for whether a requested
+    k was honoured or silently widened.
+    """
+    b = _move_batch(batch, device)
+    with torch.no_grad():
+        model(input_ids=b["input_ids"])
+    ks = set()
+    core = model.model if hasattr(model, "model") else model
+    for layer in getattr(core, "layers", []):
+        routing = getattr(getattr(layer, "mlp", None), "last_routing", None)
+        if routing is not None:
+            ks.update(int(v) for v in routing["k"].flatten().tolist())
+    return sorted(ks)
 
 
 # ------------------------------------------------------------------ gates
@@ -257,7 +346,16 @@ def gate2_ablation(model, eval_batches_by_expert=None, base_loss_by_expert=None,
 
 
 def gate3_collaboration(model, batches, k_full: int = 6, k_single: int = 1):
-    """Gate 3: mean loss at ``k_full`` must be below mean loss at ``k_single``."""
+    """Gate 3: mean loss at ``k_full`` must be below mean loss at ``k_single``.
+
+    Both arms are evaluated at fixed k: adaptive widening is forced off
+    (``widen_threshold`` pinned to 0.0 on every bank config, restored
+    afterwards) regardless of the ambient config, and the effective
+    per-token k served by each arm is read back from the banks' routing
+    and reported as ``effective_k_full`` / ``effective_k_single``. With
+    widening live, run 1's "k=1" arm actually served per-token k up to
+    full court on most tokens, so the comparison measured nothing.
+    """
     batches = list(batches) if batches else []
     device = _model_device(model)
     if not batches:
@@ -269,15 +367,19 @@ def gate3_collaboration(model, batches, k_full: int = 6, k_single: int = 1):
                         "num_batches": 0},
             "details": {"reason": "no eval batches"},
         }
-    with _EvalMode(model):
+    with _EvalMode(model), _FixedK(model):
         try:
             set_top_k(model, k_full)
             loss_full = _mean_loss(model, batches, device)
+            effective_full = _routing_ks(model, batches[0], device)
             set_top_k(model, k_single)
             loss_single = _mean_loss(model, batches, device)
+            effective_single = _routing_ks(model, batches[0], device)
         finally:
             set_top_k(model, None)
     passed = bool(loss_full < loss_single)
+    fixed_k_verified = (effective_full == [k_full]
+                         and effective_single == [k_single])
     return {
         "gate": 3,
         "pass": passed,
@@ -288,8 +390,14 @@ def gate3_collaboration(model, batches, k_full: int = 6, k_single: int = 1):
             "loss_k_single": loss_single,
             "improvement": loss_single - loss_full,
             "num_batches": len(batches),
+            "effective_k_full": effective_full,
+            "effective_k_single": effective_single,
         },
-        "details": {"criterion": "loss_k_full < loss_k_single"},
+        "details": {
+            "criterion": "loss_k_full < loss_k_single",
+            "widen_threshold_forced": 0.0,
+            "fixed_k_verified": fixed_k_verified,
+        },
     }
 
 
@@ -342,5 +450,149 @@ def gate4_context(model, make_batch, lengths=(16, 64, 256),
             "lengths": [int(x) for x in lengths],
             "criterion": "all losses finite and "
                          "loss(longest) <= loss(shortest) * (1 + max_growth)",
+        },
+    }
+
+
+# ------------------------------------------------- held-out tripwire
+
+def _tripwire_margin(model, margin):
+    if margin is not None:
+        return float(margin)
+    for _, bank in iter_banks(model):
+        return float(getattr(bank.config, "heldout_tripwire_margin", 0.5))
+    return 0.5
+
+
+def heldout_tripwire(model, batches, margin: float = None):
+    """Tripwire: grafted lm_loss vs frozen-base lm_loss on held-out data.
+
+    Computes the *pure* LM loss (``model(input_ids, labels).loss`` --
+    never the combined training objective of LM + routing supervision +
+    load balance) for the grafted model and for the frozen base (the
+    same model with every expert branch zeroed by hooks) on identical
+    batches. Fails iff ``grafted - base > margin``. ``margin`` defaults
+    to ``GinobiliConfig.heldout_tripwire_margin`` read from the model's
+    bank config. Runnable at any checkpoint: run 1's graft would have
+    tripped this by roughly +3.5 from the first checkpoint onward.
+    """
+    batches = list(batches) if batches else []
+    device = _model_device(model)
+    margin = _tripwire_margin(model, margin)
+    if not batches:
+        return {
+            "gate": "tripwire",
+            "pass": False,
+            "metrics": {"grafted_lm_loss": None, "base_lm_loss": None,
+                        "delta": None, "margin": margin, "num_batches": 0},
+            "details": {"reason": "no eval batches"},
+        }
+    with _EvalMode(model):
+        grafted = _mean_loss(model, batches, device)
+        with _ExpertsDisabled(model):
+            base = _mean_loss(model, batches, device)
+    delta = grafted - base
+    passed = bool(math.isfinite(delta) and delta <= margin)
+    return {
+        "gate": "tripwire",
+        "pass": passed,
+        "metrics": {
+            "grafted_lm_loss": grafted,
+            "base_lm_loss": base,
+            "delta": delta,
+            "margin": margin,
+            "num_batches": len(batches),
+        },
+        "details": {
+            "criterion": "grafted_lm_loss - base_lm_loss <= margin "
+                         "on identical held-out batches (pure LM loss)",
+        },
+    }
+
+
+# ------------------------------------------------------- generation
+
+def _max_ngram_repeats(tokens, n: int) -> int:
+    """Highest occurrence count of any n-gram in ``tokens`` (0 if too short)."""
+    if n <= 0 or len(tokens) < n:
+        return 0
+    counts = {}
+    best = 0
+    for i in range(len(tokens) - n + 1):
+        gram = tuple(tokens[i:i + n])
+        counts[gram] = counts.get(gram, 0) + 1
+        best = max(best, counts[gram])
+    return best
+
+
+def gate5_generation(model, prompts, eos_id: int, tokenizer=None,
+                     max_new_tokens: int = 64, ngram: int = 4,
+                     max_ngram_repeats: int = 3):
+    """Gate 5: generation smoke -- the model must produce terminating text.
+
+    Greedy-decodes each prompt (same item types as Gate 0: input-id
+    tensors, lists of ints, or strings with ``tokenizer``) up to
+    ``max_new_tokens``. A prompt passes iff generation
+
+    - emits ``eos_id`` within the budget (a model never trained to stop
+      fails here -- run 1 would have, on every prompt),
+    - does not emit ``eos_id`` as the very first token (degenerate
+      instant-stop), and
+    - is not a repetition loop: no ``ngram``-gram may occur more than
+      ``max_ngram_repeats`` times in the generated tokens.
+
+    The gate passes iff every prompt passes. Cheap by design: it is
+    meant to run against every checkpoint, not just the final one.
+    """
+    prompts = list(prompts) if prompts else []
+    device = _model_device(model)
+    per_prompt = []
+    with _EvalMode(model), torch.no_grad():
+        for item in prompts:
+            ids = _as_input_ids(item, tokenizer, device)
+            generated = []
+            current = ids
+            for _ in range(max_new_tokens):
+                logits = model(current).logits
+                nxt = int(torch.argmax(logits[:, -1, :], dim=-1).item())
+                generated.append(nxt)
+                if nxt == eos_id:
+                    break
+                nxt_t = torch.tensor([[nxt]], dtype=torch.long, device=device)
+                current = torch.cat([current, nxt_t], dim=1)
+            emitted_eos = bool(generated) and generated[-1] == eos_id
+            immediate_eos = bool(generated) and generated[0] == eos_id
+            body = generated[:-1] if emitted_eos else list(generated)
+            repeats = _max_ngram_repeats(body, ngram)
+            degenerate = repeats > max_ngram_repeats
+            per_prompt.append({
+                "tokens": generated,
+                "length": len(generated),
+                "emitted_eos": emitted_eos,
+                "immediate_eos": immediate_eos,
+                "max_ngram_repeats": repeats,
+                "degenerate_loop": degenerate,
+                "pass": bool(emitted_eos and not immediate_eos
+                             and not degenerate),
+            })
+    passed = bool(per_prompt) and all(p["pass"] for p in per_prompt)
+    return {
+        "gate": 5,
+        "pass": passed,
+        "metrics": {
+            "num_prompts": len(per_prompt),
+            "num_passed": sum(1 for p in per_prompt if p["pass"]),
+            "eos_fraction": (sum(1 for p in per_prompt if p["emitted_eos"])
+                             / len(per_prompt)) if per_prompt else 0.0,
+            "eos_id": eos_id,
+            "max_new_tokens": max_new_tokens,
+        },
+        "details": {
+            "per_prompt": per_prompt,
+            "criterion": "every prompt emits EOS within budget, not as "
+                         "the first token, with no n-gram repeated more "
+                         "than max_ngram_repeats times",
+            "ngram": ngram,
+            "max_ngram_repeats": max_ngram_repeats,
         },
     }
