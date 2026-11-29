@@ -187,3 +187,110 @@ def test_truncation_is_counted_and_logged(capsys):
     assert "1 of 1 records truncated" in out
     full = GinobiliDataset(RECORDS, byte_tokenize, bos_id=256, eos_id=257)
     assert full.truncated_records == 0
+
+
+def _long_record():
+    return {"id": "t-split", "teacher": "Muse", "experts": ["Abacus"],
+            "domain": "mathematics", "language": "en", "type": "chat",
+            "difficulty": 1, "grade": None,
+            "messages": [{"role": "user", "content": "q1"},
+                         {"role": "assistant", "content": "a1"},
+                         {"role": "user", "content": "q2"},
+                         {"role": "assistant", "content": "a2"},
+                         {"role": "user", "content": "q3"},
+                         {"role": "assistant", "content": "a3"}]}
+
+
+def test_overlong_record_splits_without_dropping_segments():
+    # An over-long record is split at segment boundaries into multiple
+    # examples; concatenating the emitted examples' segments in order
+    # reproduces the full untruncated segment sequence -- nothing
+    # dropped, nothing duplicated. (The pre-split behavior dropped
+    # every segment past the cut, including final assistant spans.)
+    from ginobili.data import render_record
+    rec = _long_record()
+    segs = render_record(rec)
+    seg_lens = [len(byte_tokenize(t)) + (1 if is_asst else 0)
+                for t, is_asst in segs]
+    max_len = 1 + seg_lens[0] + seg_lens[1] + seg_lens[2]  # BOS + 3 segs
+    ds = GinobiliDataset([rec], byte_tokenize, max_len=max_len,
+                         bos_id=256, eos_id=257)
+    assert len(ds) > 1
+    assert ds.split_records == 1 and ds.truncated_records == 1
+    assert ds.hard_cut_segments == 0
+    # Rebuild the record's full id/label streams from the examples:
+    # strip each example's BOS stamp, concatenate in order.
+    ids = [t for ex in ds.examples for t in ex["input_ids"][1:]]
+    labels = [t for ex in ds.examples for t in ex["labels"][1:]]
+    full_ids, full_labels = [], []
+    for text, is_assistant in segs:
+        seg = byte_tokenize(text)
+        seg_labels = list(seg) if is_assistant else [-100] * len(seg)
+        if is_assistant:
+            seg = seg + [257]
+            seg_labels = seg_labels + [257]
+        full_ids += seg
+        full_labels += seg_labels
+    assert ids == full_ids and labels == full_labels
+    for ex in ds.examples:
+        assert len(ex["input_ids"]) <= max_len
+        assert ex["input_ids"][0] == 256
+        assert ex["input_ids"].count(256) == 1  # exactly one BOS each
+        assert ex["expert_target"].tolist() == ds[0]["expert_target"].tolist()
+
+
+def test_split_examples_keep_supervised_eos_on_assistant_segments():
+    # Every assistant segment inside every emitted example still ends
+    # with its supervised EOS: splitting must not strand a span.
+    from ginobili.data import render_record
+    rec = _long_record()
+    segs = render_record(rec)
+    seg_lens = [len(byte_tokenize(t)) + (1 if is_asst else 0)
+                for t, is_asst in segs]
+    max_len = 1 + seg_lens[0] + seg_lens[1]  # only one turn per example
+    ds = GinobiliDataset([rec], byte_tokenize, max_len=max_len,
+                         bos_id=256, eos_id=257)
+    assert len(ds) == 3
+    for ex in ds.examples:
+        assert ex["input_ids"][-1] == 257 and ex["labels"][-1] == 257
+        assert ex["input_ids"].count(257) == 1  # one assistant segment
+
+
+def test_fitting_record_is_byte_identical_to_unsplit():
+    # Regression control: a record that fits within max_len yields
+    # exactly one example, identical to the pre-split behavior.
+    rec = _long_record()
+    ds = GinobiliDataset([rec], byte_tokenize, bos_id=256, eos_id=257)
+    assert len(ds) == 1
+    assert ds.split_records == 0 and ds.truncated_records == 0
+    from ginobili.data import render_record
+    ids, labels = [256], [-100]
+    for text, is_assistant in render_record(rec):
+        seg = byte_tokenize(text)
+        seg_labels = list(seg) if is_assistant else [-100] * len(seg)
+        if is_assistant:
+            seg = seg + [257]
+            seg_labels = seg_labels + [257]
+        ids += seg
+        labels += seg_labels
+    assert ds[0]["input_ids"] == ids and ds[0]["labels"] == labels
+
+
+def test_single_overlong_segment_is_hard_cut_and_counted(capsys):
+    # The one remaining loss: a single segment longer than max_len by
+    # itself is hard-cut to the limit and counted distinctly, while
+    # the record's other segments are still emitted whole.
+    rec = {"id": "t-hard", "teacher": "Muse", "experts": ["Abacus"],
+           "domain": "mathematics", "language": "en", "type": "chat",
+           "difficulty": 1, "grade": None,
+           "messages": [{"role": "user", "content": "x" * 100},
+                        {"role": "assistant", "content": "done"}]}
+    ds = GinobiliDataset([rec], byte_tokenize, max_len=40,
+                         bos_id=256, eos_id=257)
+    assert ds.hard_cut_segments == 1
+    assert len(ds) == 2
+    assert len(ds[0]["input_ids"]) == 40  # BOS + hard-cut segment
+    assert ds[1]["input_ids"][-1] == 257 and ds[1]["labels"][-1] == 257
+    out = capsys.readouterr().out
+    assert "1 segments hard-cut" in out
+    assert "1 records split" in out

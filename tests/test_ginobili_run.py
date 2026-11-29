@@ -202,10 +202,14 @@ def test_driver_tokenization_contract(tmp_path):
         assert any(l != -100 for l in labs)
 
 
-def test_driver_truncation_keeps_eos_at_segment_boundary(tmp_path):
-    # An over-long record must truncate at a segment boundary: the
-    # last included assistant segment keeps its EOS, and no dangling
-    # partial segment (or unterminated assistant span) is trained on.
+def test_driver_splits_overlong_record_without_dropping_segments(tmp_path):
+    # An over-long record is split at segment boundaries into multiple
+    # training examples instead of dropping its tail: the first example
+    # ends at a segment boundary with its supervised EOS, the single
+    # over-long user segment is hard-cut into its own example, and the
+    # final assistant segment is still trained on, EOS intact. (The
+    # pre-split driver behavior trained on the first example only and
+    # silently dropped the rest of the record.)
     from ginobili.data import render_record, tokenize_fn_for
 
     record = {"id": "long-1", "teacher": "Muse", "experts": ["Syntax"],
@@ -225,10 +229,12 @@ def test_driver_truncation_keeps_eos_at_segment_boundary(tmp_path):
     seg_lens = [len(tokfn(text)) + (1 if is_asst else 0)
                 for text, is_asst in render_record(record)]
     max_len = 60
-    # The setup really is over-long, and only the first two segments fit.
+    # The setup really is over-long, and only the first two segments fit
+    # in the first example; segment 3 alone exceeds the limit.
     assert 1 + sum(seg_lens) > max_len
     assert 1 + seg_lens[0] + seg_lens[1] <= max_len
     assert 1 + seg_lens[0] + seg_lens[1] + seg_lens[2] > max_len
+    assert seg_lens[2] > max_len - 1
     expected_len = 1 + seg_lens[0] + seg_lens[1]  # BOS + user + assistant+EOS
 
     model = tiny_grafted()
@@ -242,9 +248,24 @@ def test_driver_truncation_keeps_eos_at_segment_boundary(tmp_path):
         restore()
     rows = [row for input_ids, labels in captured
             for row in _unpadded_rows(input_ids, labels, tok.pad_token_id)]
-    assert len(rows) == 1
-    ids, labs = rows[0]
-    assert len(ids) == expected_len
+    assert len(rows) == 3
+    # The loader shuffles, so match rows by their (distinct) lengths.
+    by_len = {len(ids): (ids, labs) for ids, labs in rows}
+    assert set(by_len) == {expected_len, max_len, 1 + seg_lens[3]}
+    ids, labs = by_len[expected_len]
+    assert ids[-1] == tok.eos_token_id
+    assert labs[-1] == tok.eos_token_id
+    assert ids.count(tok.bos_token_id) == 1
+    assert ids.count(tok.eos_token_id) == 1
+    # The over-long user segment is hard-cut into its own example:
+    # exactly max_len long, one BOS, no EOS, nothing supervised.
+    ids, labs = by_len[max_len]
+    assert ids.count(tok.bos_token_id) == 1
+    assert ids.count(tok.eos_token_id) == 0
+    assert all(l == -100 for l in labs)
+    # The final assistant segment survives as its own example with its
+    # supervised EOS -- the span the old behavior dropped entirely.
+    ids, labs = by_len[1 + seg_lens[3]]
     assert ids[-1] == tok.eos_token_id
     assert labs[-1] == tok.eos_token_id
     assert ids.count(tok.bos_token_id) == 1
