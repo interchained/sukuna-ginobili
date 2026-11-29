@@ -15,7 +15,8 @@ from .data import EXPERTS, load_corpus, GinobiliDataset, collate, tokenize_fn_fo
 from .train import train_steps, expert_weight_movement
 from .model import build_grafted_model, base_weights_hash
 from .gates import (gate0_identity, gate1_awakening, gate2_ablation,
-                    gate3_collaboration, gate4_context)
+                    gate3_collaboration, gate4_context, gate5_generation,
+                    heldout_tripwire)
 from .shards import save_shards, load_shards, apply_shards, rollback_expert
 from .run import TrainConfig, run_training
 from .pack import (PACK_FORMAT_VERSION, save_pack, save_pack_from_shards,
@@ -46,6 +47,8 @@ __all__ = [
     "gate2_ablation",
     "gate3_collaboration",
     "gate4_context",
+    "gate5_generation",
+    "heldout_tripwire",
     "save_shards",
     "load_shards",
     "apply_shards",

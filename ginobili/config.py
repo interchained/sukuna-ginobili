@@ -22,3 +22,9 @@ class GinobiliConfig:
     # 1 = hard assignment). Spec: encouragement, not dictation.
     supervision_boost: float = 0.35
     load_balance_weight: float = 0.01
+    # Held-out tripwire margin (gates.heldout_tripwire): the grafted
+    # model's pure lm_loss on held-out records may exceed the frozen
+    # base's by at most this much before the check fails. Run 1's graft
+    # sat roughly +3.5 above base on held-out-style data and no gate
+    # ever compared the two, so the run "passed" while broken.
+    heldout_tripwire_margin: float = 0.5

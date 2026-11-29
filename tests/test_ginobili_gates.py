@@ -1,5 +1,6 @@
-"""Lane A: ginobili.gates 0-4 on a tiny CPU model (deterministic seeds)."""
+"""Lane A: ginobili.gates 0-5 + held-out tripwire on tiny CPU models."""
 import copy
+from types import SimpleNamespace
 
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
@@ -7,7 +8,8 @@ from transformers import LlamaConfig, LlamaForCausalLM
 from ginobili.config import GinobiliConfig
 from ginobili.data import EXPERTS, collate, expert_target
 from ginobili.gates import (gate0_identity, gate1_awakening, gate2_ablation,
-                            gate3_collaboration, gate4_context)
+                            gate3_collaboration, gate4_context,
+                            gate5_generation, heldout_tripwire)
 from ginobili.graft import graft_model, iter_banks, set_top_k
 from ginobili.model import build_grafted_model
 from ginobili.train import expert_weight_movement
@@ -196,6 +198,39 @@ def test_gate3_empty_batches_fail_cleanly():
     assert verdict["details"]["reason"] == "no eval batches"
 
 
+def test_gate3_forces_fixed_k_under_widening_config():
+    # Regression (audit S2): with an ambient config that widens on any
+    # uncertainty, Gate 3 must still serve exactly the requested k in
+    # both arms -- run 1's "k=1" arm silently widened to full court.
+    cfg = GinobiliConfig(expert_intermediate=32, widen_threshold=0.99)
+    torch.manual_seed(4)
+    model, _ = build_grafted_model(tiny_config(), cfg)
+    for idx in (0, 2, 5):
+        wake_expert(model, idx, scale=0.3, seed=10 + idx)
+    batches = [generic_batch(seed=21), generic_batch(seed=22)]
+    verdict = gate3_collaboration(model, batches, k_full=6, k_single=1)
+    assert verdict["metrics"]["effective_k_single"] == [1]
+    assert verdict["metrics"]["effective_k_full"] == [6]
+    assert verdict["details"]["fixed_k_verified"] is True
+    assert verdict["details"]["widen_threshold_forced"] == 0.0
+    # The ambient config value is restored afterwards, untouched.
+    for _, bank in iter_banks(model):
+        assert bank.config.widen_threshold == 0.99
+    # Sanity: outside the gate, that same config really would widen k=1.
+    set_top_k(model, 1)
+    try:
+        batch = batches[0]
+        with torch.no_grad():
+            model(input_ids=batch["input_ids"])
+        served = set()
+        for layer in model.model.layers:
+            served.update(
+                int(v) for v in layer.mlp.last_routing["k"].flatten().tolist())
+    finally:
+        set_top_k(model, None)
+    assert max(served) > 1
+
+
 # ---------------------------------------------------------------- Gate 4
 
 def test_gate4_mechanics():
@@ -230,3 +265,150 @@ def test_gate4_tight_growth_bound_is_enforced():
     losses = verdict["metrics"]["losses_by_length"]
     expected = losses["256"] <= losses["16"] * (1 - 0.999)
     assert verdict["pass"] == expected
+
+
+# ------------------------------------------------------- held-out tripwire
+
+def test_tripwire_zero_init_delta_is_zero():
+    # At zero-init the graft IS the base (Gate 0's premise): the
+    # tripwire must see delta exactly ~0 and pass at any sane margin.
+    model = grafted(seed=7)
+    batches = [generic_batch(seed=31), generic_batch(seed=32)]
+    verdict = heldout_tripwire(model, batches)
+    assert verdict["gate"] == "tripwire"
+    m = verdict["metrics"]
+    assert abs(m["delta"]) < 1e-6
+    assert abs(m["grafted_lm_loss"] - m["base_lm_loss"]) < 1e-6
+    assert m["margin"] == GINO.heldout_tripwire_margin
+    assert verdict["pass"] is True
+    # No ablation hooks left behind.
+    for _, bank in iter_banks(model):
+        for expert in bank.experts:
+            assert len(expert._forward_hooks) == 0
+
+
+def test_tripwire_margin_logic_on_awake_model():
+    model = grafted(seed=7)
+    for idx in (0, 2, 5):
+        wake_expert(model, idx, scale=1.0, seed=20 + idx)
+    batches = [generic_batch(seed=31), generic_batch(seed=32)]
+    live = heldout_tripwire(model, batches)
+    m = live["metrics"]
+    assert m["delta"] == m["grafted_lm_loss"] - m["base_lm_loss"]
+    assert m["delta"] != 0.0
+    assert live["pass"] == (m["delta"] <= m["margin"])
+    # An impossible margin fails; an unbounded one passes: the verdict
+    # is purely delta vs margin on identical batches.
+    assert heldout_tripwire(model, batches, margin=-1e9)["pass"] is False
+    assert heldout_tripwire(model, batches, margin=1e9)["pass"] is True
+
+
+def test_tripwire_margin_defaults_from_bank_config():
+    cfg = GinobiliConfig(expert_intermediate=32,
+                         heldout_tripwire_margin=-1e9)
+    torch.manual_seed(7)
+    model, _ = build_grafted_model(tiny_config(), cfg)
+    verdict = heldout_tripwire(model, [generic_batch(seed=31)])
+    assert verdict["metrics"]["margin"] == -1e9
+    assert verdict["pass"] is False  # delta 0.0 still exceeds -1e9
+
+
+def test_tripwire_empty_batches_fail_cleanly():
+    verdict = heldout_tripwire(grafted(), [])
+    assert verdict["pass"] is False
+    assert verdict["details"]["reason"] == "no eval batches"
+
+
+# ---------------------------------------------------------------- Gate 5
+
+EOS = 2
+
+
+class ScriptedModel(torch.nn.Module):
+    """A next-token lookup table dressed as a causal LM.
+
+    ``transitions`` maps the last input token to the next token; the
+    returned logits put all mass on that token. Lets the gate-5 tests
+    script exact generation behaviour (clean stop, no stop, instant
+    stop, loop) that a random tiny transformer cannot be made to emit
+    deterministically.
+    """
+
+    def __init__(self, transitions, vocab=64, default=0):
+        super().__init__()
+        self.transitions = dict(transitions)
+        self.vocab = vocab
+        self.default = default
+        self.anchor = torch.nn.Parameter(torch.zeros(1))
+
+    def forward(self, input_ids, labels=None):
+        batch, seq = input_ids.shape
+        logits = torch.full((batch, seq, self.vocab), -10.0)
+        for row in range(batch):
+            nxt = self.transitions.get(int(input_ids[row, -1]), self.default)
+            logits[row, -1, nxt] = 10.0
+        loss = torch.tensor(0.0) if labels is not None else None
+        return SimpleNamespace(logits=logits, loss=loss)
+
+
+def test_gate5_pass_on_clean_terminating_chain():
+    model = ScriptedModel({10: 11, 11: 12, 12: EOS})
+    verdict = gate5_generation(model, [[10]], eos_id=EOS, max_new_tokens=16)
+    assert verdict["gate"] == 5
+    assert verdict["pass"] is True
+    per = verdict["details"]["per_prompt"][0]
+    assert per["tokens"] == [11, 12, EOS]
+    assert per["emitted_eos"] is True
+    assert per["immediate_eos"] is False
+    assert per["degenerate_loop"] is False
+    assert verdict["metrics"]["eos_fraction"] == 1.0
+
+
+def test_gate5_fail_when_model_never_stops():
+    # Run 1's failure mode, scripted: distinct tokens forever, no EOS.
+    model = ScriptedModel({t: t + 1 for t in range(10, 60)}, default=60)
+    verdict = gate5_generation(model, [[10]], eos_id=EOS, max_new_tokens=16)
+    per = verdict["details"]["per_prompt"][0]
+    assert per["emitted_eos"] is False
+    assert per["degenerate_loop"] is False
+    assert per["length"] == 16
+    assert verdict["pass"] is False
+
+
+def test_gate5_fail_on_immediate_eos():
+    model = ScriptedModel({10: EOS})
+    verdict = gate5_generation(model, [[10]], eos_id=EOS, max_new_tokens=16)
+    per = verdict["details"]["per_prompt"][0]
+    assert per["immediate_eos"] is True
+    assert verdict["pass"] is False
+
+
+def test_gate5_fail_on_repetition_loop():
+    model = ScriptedModel({10: 11, 11: 12, 12: 11})
+    verdict = gate5_generation(model, [[10]], eos_id=EOS, max_new_tokens=32)
+    per = verdict["details"]["per_prompt"][0]
+    assert per["degenerate_loop"] is True
+    assert per["max_ngram_repeats"] > 3
+    assert verdict["pass"] is False
+
+
+def test_gate5_all_prompts_must_pass():
+    model = ScriptedModel({10: 11, 11: EOS, 20: 21, 21: 22, 22: 21})
+    verdict = gate5_generation(model, [[10], [20]], eos_id=EOS,
+                               max_new_tokens=16)
+    assert verdict["metrics"]["num_passed"] == 1
+    assert verdict["pass"] is False
+
+
+def test_gate5_real_model_mechanics():
+    model = grafted(seed=8)
+    prompt = torch.randint(0, 256, (10,))
+    verdict = gate5_generation(model, [prompt], eos_id=EOS,
+                               max_new_tokens=8)
+    assert verdict["gate"] == 5
+    assert isinstance(verdict["pass"], bool)
+    per = verdict["details"]["per_prompt"][0]
+    assert 1 <= per["length"] <= 8
+    assert per["tokens"][-1] == EOS or per["length"] == 8
+    # Model restored to its prior mode (train by default).
+    assert model.training is True

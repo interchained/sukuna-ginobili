@@ -46,6 +46,40 @@ def read_log(path):
     return [json.loads(line) for line in open(path) if line.strip()]
 
 
+class HFStyleTokenizer:
+    """Mimics an HF tokenizer: ``encode`` prepends BOS unless told not to.
+
+    Byte ids are shifted into [3, 252] so they can never collide with
+    pad (0), BOS (1) or EOS (2). Run 1's driver wrapped plain
+    ``tokenizer.encode``, so this stub reproduces the exact production
+    condition -- a BOS stamped at every segment -- that the contract
+    tests below guard against.
+    """
+
+    bos_token_id = 1
+    eos_token_id = 2
+    pad_token_id = 0
+
+    def encode(self, text, add_special_tokens=True):
+        ids = [3 + (b % 250) for b in text.encode("utf-8")]
+        return [self.bos_token_id] + ids if add_special_tokens else ids
+
+
+def capture_batches(model):
+    """Spy on model.forward; returns (captured, restore) for the batches
+    the model actually receives during run_training."""
+    captured = []
+    original = model.forward
+
+    def spy(input_ids=None, labels=None, **kwargs):
+        captured.append((input_ids.clone(),
+                         None if labels is None else labels.clone()))
+        return original(input_ids=input_ids, labels=labels, **kwargs)
+
+    model.forward = spy
+    return captured, lambda: setattr(model, "forward", original)
+
+
 def make_cfg(tmp_path, corpus, epochs, log_name):
     # 6 records, batch_size 2 -> 3 steps per epoch.
     return TrainConfig(
@@ -110,3 +144,102 @@ def test_resume_continues_without_repeating_steps(tmp_path):
     from ginobili import expert_weight_movement
     movement = expert_weight_movement(model2)
     assert sum(movement.values()) > 0
+
+
+# ------------------------------------------- tokenization contract (driver)
+
+def _contract_cfg(tmp_path, corpus, batch_size, max_len):
+    return TrainConfig(
+        corpus_dirs=[str(corpus)], epochs=1, batch_size=batch_size,
+        lr=1e-3, warmup_steps=0, max_len=max_len, k_choices=(6,), seed=5,
+        checkpoint_dir=str(tmp_path / "ckpts"), checkpoint_every_steps=100,
+        log_path=str(tmp_path / "log.jsonl"), supervision_weight=1.0)
+
+
+def _unpadded_rows(input_ids, labels, pad_id):
+    for row_ids, row_labels in zip(input_ids.tolist(), labels.tolist()):
+        pairs = [(t, l) for t, l in zip(row_ids, row_labels) if t != pad_id]
+        yield [t for t, _ in pairs], [l for _, l in pairs]
+
+
+def test_driver_tokenization_contract(tmp_path):
+    # Audit P2: run the production driver with an HF-style tokenizer
+    # and assert on the batches the model actually receives -- exactly
+    # one BOS per record, and a supervised EOS closing the assistant
+    # span. Fails on any driver that lets the tokenizer stamp specials
+    # per segment or drops EOS (both run-1 defects).
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in RECORDS[:2]))
+    tok = HFStyleTokenizer()
+    model = tiny_grafted()
+    captured, restore = capture_batches(model)
+    try:
+        run_training(model, tok,
+                     _contract_cfg(tmp_path, corpus, batch_size=2,
+                                   max_len=512),
+                     ginobili_config=GCFG)
+    finally:
+        restore()
+    assert captured, "driver never fed the model a batch"
+    rows = [row for input_ids, labels in captured
+            for row in _unpadded_rows(input_ids, labels, tok.pad_token_id)]
+    assert len(rows) == 2
+    for ids, labs in rows:
+        assert ids[0] == tok.bos_token_id
+        assert ids.count(tok.bos_token_id) == 1  # not one per segment
+        assert ids[-1] == tok.eos_token_id
+        assert labs[-1] == tok.eos_token_id  # EOS is supervised
+        assert ids.count(tok.eos_token_id) == 1  # one assistant span
+        assert labs[0] == -100  # BOS masked from the loss
+        assert any(l != -100 for l in labs)
+
+
+def test_driver_truncation_keeps_eos_at_segment_boundary(tmp_path):
+    # An over-long record must truncate at a segment boundary: the
+    # last included assistant segment keeps its EOS, and no dangling
+    # partial segment (or unterminated assistant span) is trained on.
+    from ginobili.data import render_record, tokenize_fn_for
+
+    record = {"id": "long-1", "teacher": "Muse", "experts": ["Syntax"],
+              "domain": "test", "language": "en", "type": "chat",
+              "difficulty": 1, "grade": None,
+              "messages": [
+                  {"role": "user", "content": "u" * 10},
+                  {"role": "assistant", "content": "a" * 10},
+                  {"role": "user", "content": "u" * 200},
+                  {"role": "assistant", "content": "b" * 10}]}
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.jsonl").write_text(json.dumps(record) + "\n")
+
+    tok = HFStyleTokenizer()
+    tokfn = tokenize_fn_for(tok)
+    seg_lens = [len(tokfn(text)) + (1 if is_asst else 0)
+                for text, is_asst in render_record(record)]
+    max_len = 60
+    # The setup really is over-long, and only the first two segments fit.
+    assert 1 + sum(seg_lens) > max_len
+    assert 1 + seg_lens[0] + seg_lens[1] <= max_len
+    assert 1 + seg_lens[0] + seg_lens[1] + seg_lens[2] > max_len
+    expected_len = 1 + seg_lens[0] + seg_lens[1]  # BOS + user + assistant+EOS
+
+    model = tiny_grafted()
+    captured, restore = capture_batches(model)
+    try:
+        run_training(model, tok,
+                     _contract_cfg(tmp_path, corpus, batch_size=1,
+                                   max_len=max_len),
+                     ginobili_config=GCFG)
+    finally:
+        restore()
+    rows = [row for input_ids, labels in captured
+            for row in _unpadded_rows(input_ids, labels, tok.pad_token_id)]
+    assert len(rows) == 1
+    ids, labs = rows[0]
+    assert len(ids) == expected_len
+    assert ids[-1] == tok.eos_token_id
+    assert labs[-1] == tok.eos_token_id
+    assert ids.count(tok.bos_token_id) == 1
+    assert ids.count(tok.eos_token_id) == 1
