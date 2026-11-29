@@ -81,13 +81,16 @@ def capture_batches(model):
 
 
 def make_cfg(tmp_path, corpus, epochs, log_name):
-    # 6 records, batch_size 2 -> 3 steps per epoch.
+    # 6 records, batch_size 2 -> 3 steps per epoch. eos_id=None: the
+    # byte tokenizer has no EOS of its own, so the driver falls back to
+    # the tokenizer's ids (none) instead of TrainConfig's production
+    # default of 128009, which is out of the tiny model's vocab.
     return TrainConfig(
         corpus_dirs=[str(corpus)], epochs=epochs, batch_size=2, lr=1e-3,
         warmup_steps=1, min_lr_ratio=0.1, max_len=512, k_choices=(2, 6, 12),
         seed=11, checkpoint_dir=str(tmp_path / "ckpts"),
         checkpoint_every_steps=2, log_path=str(tmp_path / log_name),
-        supervision_weight=1.0)
+        supervision_weight=1.0, eos_id=None)
 
 
 def test_driver_smoke(tmp_path):
@@ -149,11 +152,14 @@ def test_resume_continues_without_repeating_steps(tmp_path):
 # ------------------------------------------- tokenization contract (driver)
 
 def _contract_cfg(tmp_path, corpus, batch_size, max_len):
+    # eos_id=None: fall back to the stub tokenizer's own ids (BOS 1,
+    # EOS 2), the behavior these contract tests assert against.
     return TrainConfig(
         corpus_dirs=[str(corpus)], epochs=1, batch_size=batch_size,
         lr=1e-3, warmup_steps=0, max_len=max_len, k_choices=(6,), seed=5,
         checkpoint_dir=str(tmp_path / "ckpts"), checkpoint_every_steps=100,
-        log_path=str(tmp_path / "log.jsonl"), supervision_weight=1.0)
+        log_path=str(tmp_path / "log.jsonl"), supervision_weight=1.0,
+        eos_id=None)
 
 
 def _unpadded_rows(input_ids, labels, pad_id):
@@ -243,3 +249,68 @@ def test_driver_truncation_keeps_eos_at_segment_boundary(tmp_path):
     assert labs[-1] == tok.eos_token_id
     assert ids.count(tok.bos_token_id) == 1
     assert ids.count(tok.eos_token_id) == 1
+
+
+# ------------------------------------------- special-token id resolution
+
+def test_special_ids_resolution():
+    # The EOS the model is taught is a deliberate config choice, not
+    # whatever the tokenizer reports. TrainConfig defaults eos_id to
+    # 128009 (<|eot_id|>, the id llama.cpp stops on for
+    # Llama-3.1-Instruct), overriding a tokenizer's eos_token_id --
+    # for the real Llama tokenizer that is 128001 (<|end_of_text|>),
+    # which generation never stops on. The pre-fix driver read
+    # tokenizer.eos_token_id directly, teaching the wrong stop id.
+    from ginobili.run import _resolve_special_ids
+    tok = HFStyleTokenizer()  # bos_token_id 1, eos_token_id 2
+    cfg = TrainConfig(corpus_dirs=[])
+    assert cfg.eos_id == 128009
+    assert _resolve_special_ids(tok, cfg) == (1, 128009)
+    # None falls back to the tokenizer's own ids.
+    cfg = TrainConfig(corpus_dirs=[], bos_id=None, eos_id=None)
+    assert _resolve_special_ids(tok, cfg) == (1, 2)
+    # Explicit ids win outright.
+    cfg = TrainConfig(corpus_dirs=[], bos_id=7, eos_id=8)
+    assert _resolve_special_ids(tok, cfg) == (7, 8)
+    # A plain callable tokenizer carries no special ids at all.
+    cfg = TrainConfig(corpus_dirs=[], bos_id=None, eos_id=None)
+    assert _resolve_special_ids(byte_tokenize, cfg) == (None, None)
+
+
+def test_driver_default_eos_is_eot(tmp_path):
+    # End to end through the production driver with NO eos override:
+    # the batches the model receives close the assistant span with the
+    # supervised 128009, not the stub tokenizer's eos_token_id (2).
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in RECORDS[:2]))
+    tok = HFStyleTokenizer()
+    torch.manual_seed(3)
+    cfg_model = LlamaConfig(hidden_size=64, intermediate_size=128,
+                            num_hidden_layers=2, num_attention_heads=4,
+                            num_key_value_heads=2, vocab_size=128256)
+    model = LlamaForCausalLM(cfg_model)
+    graft_model(model, GCFG)
+    cfg = TrainConfig(
+        corpus_dirs=[str(corpus)], epochs=1, batch_size=2, lr=1e-3,
+        warmup_steps=0, max_len=512, k_choices=(6,), seed=5,
+        checkpoint_dir=str(tmp_path / "ckpts"), checkpoint_every_steps=100,
+        log_path=str(tmp_path / "log.jsonl"), supervision_weight=1.0)
+    captured, restore = capture_batches(model)
+    try:
+        summary = run_training(model, tok, cfg, ginobili_config=GCFG)
+    finally:
+        restore()
+    assert summary["eos_id"] == 128009
+    assert summary["bos_id"] == tok.bos_token_id
+    rows = [row for input_ids, labels in captured
+            for row in _unpadded_rows(input_ids, labels, tok.pad_token_id)]
+    assert len(rows) == 2
+    for ids, labs in rows:
+        assert ids[0] == tok.bos_token_id
+        assert ids.count(tok.bos_token_id) == 1
+        assert ids[-1] == 128009
+        assert labs[-1] == 128009  # the taught stop id is supervised
+        assert ids.count(128009) == 1  # one assistant span
+        assert tok.eos_token_id not in ids  # tokenizer's EOS never used

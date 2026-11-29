@@ -99,12 +99,16 @@ class GinobiliDataset(Dataset):
     Truncation at `max_len` cuts at segment boundaries: a segment is
     included whole (with its EOS) or not at all, so training never sees
     an unterminated assistant span. The single exception is a first
-    segment longer than max_len by itself, which is hard-cut.
+    segment longer than max_len by itself, which is hard-cut. Records
+    that lose segments to truncation are counted in
+    `truncated_records` and logged at build time -- run 1's cuts were
+    silent, which hid exactly how much of the corpus was affected.
     """
 
     def __init__(self, records: list[dict], tokenize, max_len: int = 2048,
                  bos_id: int = None, eos_id: int = None):
         self.examples = []
+        self.truncated_records = 0
         for record in records:
             chunks = []
             for text, is_assistant in render_record(record):
@@ -116,13 +120,17 @@ class GinobiliDataset(Dataset):
                 chunks.append((seg, seg_labels))
             limit = max_len - (1 if bos_id is not None else 0)
             ids, labels = [], []
+            truncated = False
             for seg, seg_labels in chunks:
                 if len(ids) + len(seg) > limit:
                     if not ids:
                         ids, labels = seg[:limit], seg_labels[:limit]
+                    truncated = True
                     break
                 ids.extend(seg)
                 labels.extend(seg_labels)
+            if truncated:
+                self.truncated_records += 1
             if bos_id is not None:
                 ids, labels = [bos_id] + ids, [-100] + labels
             self.examples.append({
@@ -130,6 +138,11 @@ class GinobiliDataset(Dataset):
                 "labels": labels,
                 "expert_target": expert_target(record),
             })
+        if self.truncated_records:
+            print(f"[dataset] {self.truncated_records} of {len(records)} "
+                  f"records truncated at max_len={max_len} "
+                  f"(segment-boundary cut; dropped segments are not "
+                  f"trained on)", flush=True)
 
     def __len__(self):
         return len(self.examples)

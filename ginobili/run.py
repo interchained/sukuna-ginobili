@@ -57,6 +57,13 @@ class TrainConfig:
     warmup_steps: int = 0
     min_lr_ratio: float = 0.1
     max_len: int = 2048
+    bos_id: int = None  # None -> tokenizer.bos_token_id
+    # Deliberate, NOT the tokenizer default: Llama-3.1's
+    # tokenizer.eos_token_id is 128001 (<|end_of_text|>), but Instruct
+    # generation stops on 128009 (<|eot_id|>) -- the id llama.cpp treats
+    # as stop. Teach the id the runtime actually stops on. None falls
+    # back to tokenizer.eos_token_id.
+    eos_id: int = 128009
     k_choices: tuple = (4, 6, 8, 12)
     seed: int = 0
     checkpoint_dir: str = "checkpoints"
@@ -75,6 +82,24 @@ def _tokenize_fn(tokenizer):
     segment; the dataset owns BOS/EOS now and the tokenizer adds none.
     """
     return tokenize_fn_for(tokenizer)
+
+
+def _resolve_special_ids(tokenizer, train_cfg: TrainConfig):
+    """Resolve the (bos_id, eos_id) the dataset will stamp.
+
+    Config wins; a None field falls back to the tokenizer's own id.
+    The TrainConfig eos default (128009) deliberately overrides
+    tokenizer.eos_token_id (128001 for Llama-3.1): the model must be
+    taught the stop id the runtime stops on, not the tokenizer's
+    generic end-of-text id.
+    """
+    bos_id = train_cfg.bos_id
+    if bos_id is None:
+        bos_id = getattr(tokenizer, "bos_token_id", None)
+    eos_id = train_cfg.eos_id
+    if eos_id is None:
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+    return bos_id, eos_id
 
 
 def _pad_id(tokenizer) -> int:
@@ -136,10 +161,10 @@ def run_training(model, tokenizer, train_cfg: TrainConfig,
     records = _load_records(train_cfg.corpus_dirs)
     if not records:
         raise ValueError(f"no corpus records found in {train_cfg.corpus_dirs}")
+    bos_id, eos_id = _resolve_special_ids(tokenizer, train_cfg)
     dataset = GinobiliDataset(records, _tokenize_fn(tokenizer),
                               max_len=train_cfg.max_len,
-                              bos_id=getattr(tokenizer, "bos_token_id", None),
-                              eos_id=getattr(tokenizer, "eos_token_id", None))
+                              bos_id=bos_id, eos_id=eos_id)
     steps_per_epoch = math.ceil(len(dataset) / train_cfg.batch_size)
     total_steps = steps_per_epoch * train_cfg.epochs
     pad_id = _pad_id(tokenizer)
@@ -258,6 +283,8 @@ def run_training(model, tokenizer, train_cfg: TrainConfig,
         "epochs_completed": train_cfg.epochs,
         "steps_per_epoch": steps_per_epoch,
         "records": len(records),
+        "bos_id": bos_id,
+        "eos_id": eos_id,
         "final_loss": final_loss,
         "final_lm_loss": final_lm_loss,
         "checkpoints": checkpoints,

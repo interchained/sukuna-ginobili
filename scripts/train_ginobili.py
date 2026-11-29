@@ -73,6 +73,14 @@ def main(argv=None) -> int:
                     choices=["float32", "bfloat16", "float16"])
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--supervision-weight", type=float, default=1.0)
+    ap.add_argument("--bos-id", type=int, default=None,
+                    help="BOS token id stamped once per record "
+                         "(default: the tokenizer's bos_token_id)")
+    ap.add_argument("--eos-id", type=int, default=None,
+                    help="supervised EOS token id taught after every "
+                         "assistant segment (default: 128009, Llama-3.1 "
+                         "<|eot_id|> -- the id llama.cpp stops on, NOT "
+                         "the tokenizer's eos_token_id 128001)")
     args = ap.parse_args(argv)
 
     gcfg = GinobiliConfig()
@@ -89,6 +97,15 @@ def main(argv=None) -> int:
         base_model_id = args.model
     graft_model(model, gcfg)
 
+    special = {}
+    if args.bos_id is not None:
+        special["bos_id"] = args.bos_id
+    if args.eos_id is not None:
+        special["eos_id"] = args.eos_id
+    elif args.tiny:
+        # The byte tokenizer has no in-vocab EOS; TrainConfig's 128009
+        # default targets the real Llama tokenizer.
+        special["eos_id"] = None
     train_cfg = TrainConfig(
         corpus_dirs=args.corpus,
         epochs=args.epochs,
@@ -105,6 +122,7 @@ def main(argv=None) -> int:
         dtype=args.dtype,
         device=args.device,
         supervision_weight=args.supervision_weight,
+        **special,
     )
     summary = run_training(model, tokenizer, train_cfg, ginobili_config=gcfg,
                            resume_from=args.resume, base_model_id=base_model_id)
